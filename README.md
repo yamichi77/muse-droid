@@ -24,8 +24,8 @@
 このリポジトリはソースコード配布です。JDK 17、Android SDK Platform 35、Build Tools 35.0.0、Platform Tools、Python 3.13 を用意します。Windows の PowerShell では次の手順で標準版を作れます。
 
 ```powershell
-git clone https://github.com/yamichi77/MuseDroid.git
-cd MuseDroid
+git clone https://github.com/yamichi77/muse-droid.git
+cd muse-droid
 $env:MUSE_BUILD_PYTHON = py -3.13 -c "import sys; print(sys.executable)"
 .\scripts\build.ps1 -Checks
 ```
