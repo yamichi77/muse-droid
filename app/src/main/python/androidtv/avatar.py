@@ -8,7 +8,7 @@ IDENTITY = "/api/gadget/identity"
 MAX_IMAGE = 2 * 1024 * 1024
 
 
-def target(data):
+def target(data, *, rendition=True):
     result = data["result"]
     avatar = result.get("avatar") or {}
     image = avatar.get("image") or {}
@@ -20,9 +20,13 @@ def target(data):
             break
     else:
         return None
-    rend = avatar.get("still_renditions") or {}
-    sizes = [s for s in rend.get("sizes", []) if type(s) is int and 0 < s <= 2048]
-    if sizes and "webp" in rend.get("formats", []):
+    rend = avatar.get("still_renditions")
+    if not rendition or not isinstance(rend, dict):
+        rend = {}
+    sizes = rend.get("sizes")
+    formats = rend.get("formats")
+    sizes = [s for s in sizes if type(s) is int and 0 < s <= 2048] if isinstance(sizes, list) else []
+    if sizes and isinstance(formats, list) and "webp" in formats:
         size = min((s for s in sizes if s >= 512), default=max(sizes))
         url += f"&size={size}&format=webp"
     rev = result.get("updated_ms")
@@ -42,26 +46,40 @@ async def fetch(session, path, limit):
 
 
 async def sync(session, native, live):
+    if not live():
+        return "offline"
     status, data = await fetch(session, IDENTITY, 65536)
+    if not live():
+        return "offline"
     if status != 200:
         return f"identity_{status}"
-    source = target(json.loads(data))
+    identity = json.loads(data)
+    source = target(identity)
     if not source:
         return "pending"
     url, rev = source
     if rev and native.avatarRevision() == rev:
         return "current"
-    for attempt in range(4):
+    pending = 0
+    while True:
         if not live():
             return "offline"
         status, blob = await fetch(session, url, MAX_IMAGE)
-        if status != 202:
+        if not live():
+            return "offline"
+        if status in (400, 406, 415, 422):
+            # A server may advertise WebP before its renderer supports this size.
+            # Use only the original path from the same identity, never retry a denial.
+            original = target(identity, rendition=False)[0]
+            if original != url:
+                url = original
+                continue
+        if status != 202 or pending == 3:
             break
+        pending += 1
         await asyncio.sleep(5)
     if status != 200:
         return f"image_{status}"
-    if not live():
-        return "offline"
     ok = await asyncio.to_thread(native.acceptAvatar, blob, rev)
     return "current" if ok else "decode_error"
 
@@ -76,10 +94,20 @@ async def watch(service, native, live_session):
             session = live_session(service)
             if session is not last:
                 last, due, retry = session, 0, 30
+                if session is None:
+                    native.avatarStatus("offline")
             if session and (native.takeAvatarRefresh() or loop.time() >= due):
+                def live():
+                    return not service._stop.is_set() and live_session(service) is session
+
                 native.avatarStatus("syncing")
                 try:
-                    result = await asyncio.wait_for(sync(session, native, lambda: live_session(service) is session), 45)
+                    result = await asyncio.wait_for(sync(session, native, live), 45)
+                    if not live():
+                        result = "offline"
+                except asyncio.CancelledError:
+                    native.avatarStatus("offline")
+                    raise
                 except Exception:
                     result = "retry"
                 native.avatarStatus(result)

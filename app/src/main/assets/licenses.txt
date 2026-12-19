@@ -1,5 +1,5 @@
 NOTICE
-MuseDroid / Android Use 0.8.0
+MuseDroid / Android Use 1.0.0
 Personal, unofficial Android client. Not a Meta product.
 
 Muse Gadget Everywhere
@@ -15,7 +15,9 @@ Muse Gadget SDK
 Copyright Meta Platforms, Inc. and affiliates.
 https://github.com/facebookincubator/muse-gadget-sdk
 6a1630e38ee1444b648beea70b02a2ef10bc9ac1
-Apache License 2.0. MuseDroid adapts link_client.py to stream binary responses on the Gadget API. SDK tokens are separately governed by https://gadgets.muse.ai/sdk-terms.
+Apache License 2.0. MuseDroid adapts link_client.py for streaming binary
+responses on the Gadget API, command deadlines and session cleanup.
+SDK tokens are separately governed by https://gadgets.muse.ai/sdk-terms.
 No SDK token, Meta artwork, or upstream avatar is included.
 
 Gradle wrapper and Chaquopy are used to build and package this application.

@@ -91,6 +91,57 @@ def check_trust_store():
 
 
 
+def check_stopping_service():
+    """Use a private copy of the packaged adapter so no live connection can be touched."""
+    import asyncio
+    import importlib.util
+    from types import SimpleNamespace
+
+    spec = importlib.util.find_spec("androidtv.service")
+    adapter = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(adapter)
+    called = []
+
+    async def record(session):
+        called.append(session)
+        return "ok"
+
+    async def probe():
+        stop = asyncio.Event()
+        session = object()
+        adapter._service = SimpleNamespace(_stop=stop, stop=stop.set, _current=session)
+        adapter._loop = asyncio.get_running_loop()
+        adapter._live = lambda service: service._current
+        assert await asyncio.to_thread(adapter.with_session, record, 3) == "ok"
+
+        clock = [0.0]
+        adapter.time = SimpleNamespace(monotonic=lambda: clock[0])
+
+        def expire_during_lookup(service):
+            clock[0] += 5.0
+            return service._current
+
+        def reconnect_during_lookup(service):
+            service._current = object()
+            return service._current
+
+        def stop_during_lookup(service):
+            adapter.stop()
+            return service._current
+
+        for lookup in (expire_during_lookup, reconnect_during_lookup, stop_during_lookup, lambda service: service._current):
+            adapter._live = lookup
+            try:
+                await asyncio.to_thread(adapter.with_session, record, 3)
+            except (ConnectionError, TimeoutError):
+                pass
+            else:
+                raise AssertionError("service accepted a stale call")
+        assert called == [session]
+
+    asyncio.run(probe())
+
+
 def check_commands():
     """Loop one synthetic invocation through the original SDK and the live Android bridge."""
     import asyncio
@@ -109,6 +160,7 @@ def check_commands():
     async def local():
         sess = LinkSession(noise_host="invalid.invalid", vm_id="local", vm_auth_token="",
                            device=desc, run_command=runtime.run_command)
+        service._bind_session(sess, runtime.executor)
         replies = []
         async def respond(message):
             replies.append(message)
@@ -149,6 +201,35 @@ def check_commands():
         await invoke("speech.say", {"text": "hello"}, False)
         assert (await invoke("camera.request"))["state"] == "waiting_for_owner"
         await invoke("location.request", {}, False)
+        # Hold the only slot until the timeout is spent. No stale work may reach Android.
+        sess._invokes = asyncio.Semaphore(0)
+        expired = asyncio.create_task(sess._invoke({"id": "late", "command": "screen.clear", "timeout_ms": 100}))
+        await asyncio.sleep(.15)
+        sess._invokes.release()
+        await expired
+        assert replies.pop()["error"] == "command expired before execution"
+
+        # Disconnect while ownership verification is already running in a shielded worker.
+        import threading
+        checking, resume = threading.Event(), threading.Event()
+        def guard():
+            checking.set()
+            return resume.wait(5)
+        sess._owner_guard = guard
+        pending = asyncio.create_task(sess._invoke({"id": "old", "command": "screen.clear"}))
+        try:
+            assert await asyncio.to_thread(checking.wait, 3)
+            run = sess._run_command
+            sess._mark_closed()
+            pending.cancel()
+        finally:
+            resume.set()
+        await asyncio.gather(pending, return_exceptions=True)
+        await asyncio.wait_for(sess._invokes.acquire(), 3)
+        assert not replies
+        # A command already past the SDK queue still carries its invalidated Android flag.
+        old = await asyncio.to_thread(run, "screen.clear", {}, 2000)
+        assert not old["ok"] and "inactive" in old["error"]
     asyncio.run(local())
 
 

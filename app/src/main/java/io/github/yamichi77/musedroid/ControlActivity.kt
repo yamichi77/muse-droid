@@ -3,7 +3,6 @@ package io.github.yamichi77.musedroid
 import android.Manifest
 import android.app.*
 import android.content.*
-import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.graphics.*
 import android.graphics.drawable.GradientDrawable
@@ -12,6 +11,7 @@ import android.net.Uri
 import android.os.*
 import android.provider.MediaStore
 import android.provider.Settings
+import android.util.TypedValue
 import android.view.*
 import android.widget.*
 import io.github.yamichi77.musedroid.Ui.dp
@@ -19,7 +19,6 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.lang.ref.WeakReference
-import java.util.Locale
 
 class ControlActivity : Activity() {
     private val handler = Handler(Looper.getMainLooper())
@@ -44,8 +43,10 @@ class ControlActivity : Activity() {
     private val nav by lazy { LinearLayout(this).apply { setPadding(dp(12),dp(6),dp(12),dp(6)); setBackgroundColor(getColor(R.color.surface)) } }
     private var page = 0
     val homeVisible get() = page == 0 && hasWindowFocus()
-    private var signature = ""
+    private var signature: List<Any?>? = null
+    private var selectedTab = -1
     private var cardView: TextView? = null
+    private var pcCountdown: TextView? = null
     private val tick = object : Runnable {
         override fun run() { refresh(); handler.postDelayed(this, 700) }
     }
@@ -53,7 +54,6 @@ class ControlActivity : Activity() {
     override fun onCreate(bundle: Bundle?) {
         super.onCreate(bundle)
         page = bundle?.getInt("page") ?: 0
-        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         scroll.addView(content)
         root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
         root.addView(nav)
@@ -64,8 +64,9 @@ class ControlActivity : Activity() {
     override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); goto(0) }
     override fun onResume() {
         super.onResume()
+        MuseAvatar.expireExportIfNeeded()
         DeviceBridge.dashboard = WeakReference(this)
-        signature = ""
+        signature = null
         tick.run()
     }
     override fun onPause() {
@@ -102,40 +103,106 @@ class ControlActivity : Activity() {
                 refresh()
             }.show()
     }
-    private fun goto(index: Int) { page=index; signature=""; scroll.scrollTo(0,0); refresh() }
+    private fun goto(index: Int) { page=index; scroll.scrollTo(0,0); refresh() }
 
     fun refresh() {
         if (isFinishing || isDestroyed) return
+        if (GadgetService.clearingRegistration) {
+            if (signature != listOf("clearing", page)) {
+                signature = listOf("clearing", page)
+                cardView = null
+                pcCountdown = null
+                content.removeAllViews()
+                if (selectedTab != page) updateTabs()
+                block("端末の登録情報を消去しています", "完了までお待ちください。")
+            }
+            return
+        }
         val b = bridge
         val state = GadgetService.lastState
-        val sig = listOf(page,state,paired,MuseAvatar.image,MuseAvatar.status,b?.card?.title,b?.card?.text,b?.request,b?.autoState,AutoShare.kinds.map { AutoShare.enabled(this,it) },b?.selected,b?.allowAudio,
-            b?.batteryAlert,b?.notificationAlert,b?.speechState,b?.mode,b?.showEffects,b?.adbUntil,
-            ScreenAccess.connected!=null,AppNotices.connected, (b?.adbUntil ?: 0) > DeviceBridge.now(),
-            b?.sharing).joinToString("|")
-        if (signature == sig) return
+        // A status change on another tab shouldn't replace the controls under the user's finger.
+        val registered = page != 1 && paired
+        val pcSeconds = ((b?.adbUntil ?: 0L) - DeviceBridge.now() + 999) / 1000
+        val saveFailed = SharingSettings.saveFailed
+        val sig = when (page) {
+            0 -> listOf(page, state, b, saveFailed, registered, MuseAvatar.image, b?.card, b?.request, b?.mode, b?.sharing, pcSeconds > 0)
+            1 -> listOf(page, state, b, saveFailed, b?.mode, ScreenAccess.connected != null, b?.allowAudio,
+                b?.speechState, b?.showEffects, pcSeconds > 0)
+            else -> listOf(page, state, b, saveFailed, registered, MuseAvatar.image, MuseAvatar.status, b?.autoState,
+                if (registered) AutoShare.kinds.map { AutoShare.enabled(this, it) } else null,
+                b?.selected, b?.batteryAlert, b?.notificationAlert, AppNotices.connected)
+        }
+        if (signature == sig) {
+            updateCountdown(pcSeconds)
+            return
+        }
         signature = sig
         cardView = null
+        pcCountdown = null
         content.removeAllViews()
+        if (selectedTab != page) updateTabs()
+        val brightness = b?.brightness ?: -1f
+        if (window.attributes.screenBrightness != brightness)
+            window.attributes = window.attributes.apply { screenBrightness = brightness }
+        if (saveFailed) {
+            block("共有設定を保存できませんでした",
+                "再起動すると以前の許可に戻る場合があります。空き容量を確認して再保存してください。保存できない場合は Android の設定でユーザー補助やカメラ、位置情報の許可を解除してください。") {
+                addView(btn("現在の設定を再保存") { SharingSettings.retry() })
+            }
+        }
+        when(page) {
+            0 -> home(b, state, registered, pcSeconds > 0)
+            1 -> controls(b, pcSeconds > 0)
+            else -> sharing(b, registered)
+        }
+        updateCountdown(pcSeconds)
+    }
+
+    private fun updateCountdown(seconds: Long) {
+        val view = pcCountdown ?: return
+        val text = "許可中　残り ${seconds / 60}:${(seconds % 60).toString().padStart(2, '0')}"
+        if (view.text != text) view.text = text
+    }
+
+    private fun LinearLayout.pcSession(b: DeviceBridge) {
+        val remaining = label("", 15f, R.color.ok, true)
+        pcCountdown = remaining
+        val revoke = btn("PC の接続を解除") { b.adbUntil = 0 }
+        val config = resources.configuration
+        if (config.screenHeightDp < 480 && config.screenWidthDp >= 560) {
+            addView(LinearLayout(context).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                addView(remaining, LinearLayout.LayoutParams(0, -2, 1f))
+                addView(revoke, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(8) })
+            })
+        } else {
+            addView(remaining)
+            addView(revoke)
+        }
+    }
+
+    private fun updateTabs() {
+        selectedTab = page
         nav.removeAllViews()
         val tabs = listOf("ホーム","端末操作","共有・設定")
         tabs.forEachIndexed { index,s ->
+            val weight = if (resources.configuration.fontScale > 1.25f) s.length + 1f else 1f
             nav.addView(label(s,14f,if (index==page) R.color.accent else R.color.ink_dim,true).apply {
                 gravity = Gravity.CENTER
+                setPadding(dp(5), 0, dp(5), 0)
+                maxLines = 1
+                setAutoSizeTextTypeUniformWithConfiguration(
+                    dp(10), maxOf(dp(11), textSize.toInt()), 1, TypedValue.COMPLEX_UNIT_PX
+                )
                 isSelected = index==page
                 if (isSelected) background = GradientDrawable().apply { cornerRadius=dp(14).toFloat(); setColor(0xff283d42.toInt()) }
                 setOnClickListener { goto(index) }
                 isFocusable=true
-            },LinearLayout.LayoutParams(0,dp(48),1f))
-        }
-        window.attributes = window.attributes.apply { screenBrightness = b?.brightness ?: -1f }
-        when(page) {
-            0 -> home(b,state)
-            1 -> controls(b)
-            else -> sharing(b)
+            },LinearLayout.LayoutParams(0,dp(48),weight))
         }
     }
 
-    private fun home(b: DeviceBridge?, state: String) {
+    private fun home(b: DeviceBridge?, state: String, paired: Boolean, pcAllowed: Boolean) {
         val status = when(state) {
             "connected" -> "接続済み"
             "unpaired" -> "端末内で実行中"
@@ -145,16 +212,26 @@ class ControlActivity : Activity() {
             else -> "準備中"
         }
         val tone = if (connected) R.color.ok else if (state=="error") R.color.bad else R.color.ink_dim
-        content.addView(LinearLayout(this).apply {
+        val heading = label("MuseDroid",23f,R.color.ink,true)
+        val connection = label(status,13f,tone,true)
+        val row = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
-            addView(label("MuseDroid",23f,R.color.ink,true),LinearLayout.LayoutParams(0,-2,1f))
             addView(Ui.dot(context, getColor(tone)))
-            addView(label(status,13f,tone,true))
-        })
-        content.addView(AvatarView(this).apply { mode=state },LinearLayout.LayoutParams(-1,dp(156)))
+            addView(connection)
+        }
+        val available = resources.displayMetrics.widthPixels - content.paddingLeft - content.paddingRight
+        if (heading.paint.measureText("MuseDroid") + connection.paint.measureText(status) + dp(28) > available)
+            content.addView(heading)
+        else row.addView(heading,0,LinearLayout.LayoutParams(0,-2,1f))
+        content.addView(row)
+        val compact = resources.configuration.screenHeightDp < 480
+        val avatar = AvatarView(this).apply { mode=state }
+        if (!compact) content.addView(avatar,LinearLayout.LayoutParams(-1,dp(156)))
+        if (pcAllowed && b != null) block("PC からの操作") { pcSession(b) }
         if (b?.sharing == true) {
             content.addView(btn(if (b.mode == "control") "画面操作をオフにする" else "画面共有をオフにする") { b.setMode("off") })
         }
+        if (compact) content.addView(avatar,LinearLayout.LayoutParams(-1,dp(72)))
         if (b != null && b.request.isNotEmpty()) {
             val photo = b.request == "camera"
             block(if (photo) "写真を見せてほしいそうです" else "位置情報のリクエスト", "送る前に内容を確認できます。") {
@@ -184,7 +261,7 @@ class ControlActivity : Activity() {
 
         }
         if (!paired) {
-            block("この端末をMuseにつなぐ", "別のスマホの Muse アプリと、あなたの SDK トークンを用意してください。") {
+            block("Muse につなぐ", "別のスマホの Muse アプリと、あなたの SDK トークンを用意してください。") {
                 addView(btn("ペアリングを始める",true) { pair() })
             }
         } else if (connected) {
@@ -213,6 +290,7 @@ class ControlActivity : Activity() {
     }
 
     private fun pair() {
+        if (GadgetService.clearingRegistration) return
         if (GadgetService.lastState !in setOf("stopped","error")) {
             confirm("いったん停止します", "ペアリング中は端末操作と通話を停止します。","停止して進む") {
                 GadgetService.stop(this)
@@ -233,16 +311,20 @@ class ControlActivity : Activity() {
     private fun diagnostics() {
         LocalClient.execute(this,"device.status") {
             val p=it.optJSONObject("payload")
-            if (p == null) toast(it.optString("error"))
-            else AlertDialog.Builder(this).setTitle("端末の状態")
-                .setMessage("バッテリー　${p.optJSONObject("battery")?.optInt("percent")} %\n空き容量　${p.optLong("free_mib")/1024} GiB\n利用可能なセンサー　${p.optJSONArray("available")?.length()} 種\n\n直近の依頼\n${p.optString("last_command").ifEmpty { "まだありません" }}")
+            if (p == null) return@execute toast(it.optString("error"))
+            val battery = p.optJSONObject("battery")?.optInt("percent", -1)?.takeIf { it in 0..100 }
+                ?.let { "$it %" } ?: "取得できません"
+            val space = if (p.has("free_mib")) "${p.optLong("free_mib") / 1024} GiB" else "取得できません"
+            val sensors = p.optJSONArray("available")?.let { "${it.length()} 種" } ?: "取得できません"
+            AlertDialog.Builder(this).setTitle("端末の状態")
+                .setMessage("バッテリー　$battery\n空き容量　$space\n利用可能なセンサー　$sensors\n\n直近の依頼\n${p.optString("last_command").ifEmpty { "まだありません" }}")
                 .setPositiveButton("閉じる",null).show()
         }
     }
 
     fun showCard(msg: Message): Boolean {
         if (page != 0) return false
-        signature=""
+        signature = null
         refresh()
         scroll.smoothScrollTo(0,0)
         return true
@@ -256,12 +338,12 @@ class ControlActivity : Activity() {
             addView(btn("ホームへ") { goto(0) })
         }
     }
-    private fun controls(b: DeviceBridge?) {
+    private fun controls(b: DeviceBridge?, pcAllowed: Boolean) {
         title("端末操作")
         if (b==null || !active()) { needService(); return }
-        block("画面の読み取りと操作", "ユーザー補助を有効にすると、Muse が前面のアプリを読み取り、操作できます。時間制限はありません。ロック中や消灯中は一時停止します。") {
+        block("画面の共有と操作", "ユーザー補助を有効にすると、Muse が前面のアプリを読み取り、操作できます。時間制限はありません。ロック中や消灯中は一時停止します。") {
             if (ScreenAccess.connected == null) {
-                addView(btn("ユーザー補助の設定へ", true) { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) })
+                addView(btn("ユーザー補助設定", true) { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) })
             } else {
                 addView(label(when (b.mode) {
                     "control" -> "読み取りと操作が有効です"
@@ -286,7 +368,8 @@ class ControlActivity : Activity() {
             })
             if (b.allowAudio) {
                 val speech = when (b.speechState) {
-                    "unavailable", "failed", "missing_japanese_voice" -> "日本語の音声エンジンを確認してください"
+                    "missing_japanese_voice" -> "端末の読み上げ設定で日本語の音声データを確認してください"
+                    "unavailable", "failed" -> "読み上げができませんでした。音声エンジンと日本語の音声データを確認してください"
                     "initializing", "queued" -> "準備中…"
                     "speaking" -> "読み上げ中"
                     "completed" -> "読み上げ完了"
@@ -294,16 +377,14 @@ class ControlActivity : Activity() {
                 }
                 if (speech.isNotEmpty()) addView(label(speech))
                 addView(Ui.actions(context,btn("読み上げテスト") {
-                    LocalClient.execute(this@ControlActivity,"speech.say",obj("text" to "こんにちは。音声の読み上げテストです。")) {
-                        if (!it.optBoolean("ok")) toast("読み上げを開始できませんでした")
-                    }
+                    if (!b.previewSpeech()) toast("読み上げを開始できませんでした")
                 }, btn("音声を停止") { b.stopSpeech() }))
             }
         }
         block("PC からの操作", "許可済みの ADB クライアントも同じ機能を利用できます。画面消灯で解除します。") {
-            val on = b.adbUntil > DeviceBridge.now()
-            addView(btn(if (on) "PC の接続を解除" else "10分間だけ許可") {
-                b.adbUntil = if (on) 0 else DeviceBridge.now()+DeviceBridge.SESSION
+            if (pcAllowed) pcSession(b)
+            else addView(btn("10分間だけ許可") {
+                if (bridge === b && active()) b.adbUntil = DeviceBridge.now() + DeviceBridge.SESSION
             })
         }
     }
@@ -375,17 +456,27 @@ class ControlActivity : Activity() {
         play()
     }
 
+    private var loadingApps = false
     private fun chooseApp(b: DeviceBridge) {
-        val apps = packageManager.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER),0)
-            .filter { it.activityInfo.packageName != packageName && it.activityInfo.applicationInfo.flags and ApplicationInfo.FLAG_SYSTEM == 0 }
-            .distinctBy { it.activityInfo.packageName }.sortedBy { it.loadLabel(packageManager).toString() }
-        if (apps.isEmpty()) { toast("選択できる追加アプリがありません"); return }
-        val labels = apps.map { "${it.loadLabel(packageManager)}\n${it.activityInfo.packageName}" }.toTypedArray()
-        AlertDialog.Builder(this).setTitle("通知元を選択").setItems(labels) { _,i ->
-            b.selectApp(apps[i].activityInfo.packageName); refresh()
-        }.show()
+        if (loadingApps) return
+        loadingApps = true
+        Thread({
+            val apps = try { b.launchers(userAppsOnly = true).sortedBy { it.label }.toList() }
+                catch (_: Exception) { null }
+            runOnUiThread {
+                loadingApps = false
+                if (isFinishing || isDestroyed || !hasWindowFocus() || page != 2 || bridge !== b || !connected)
+                    return@runOnUiThread
+                if (apps == null) return@runOnUiThread toast("アプリ一覧を取得できませんでした")
+                if (apps.isEmpty()) return@runOnUiThread toast("選択できる追加アプリがありません")
+                val labels = apps.map { "${it.label}\n${it.pkg}" }.toTypedArray()
+                AlertDialog.Builder(this).setTitle("通知元を選択").setItems(labels) { _, i ->
+                    if (bridge === b && connected) { b.selectApp(apps[i].pkg); refresh() }
+                }.show()
+            }
+        }, "muse-apps").start()
     }
-private fun sharing(b: DeviceBridge?) {
+    private fun sharing(b: DeviceBridge?, paired: Boolean) {
         title("共有・設定")
         if (paired) {
             val info = when (MuseAvatar.status) {
@@ -398,10 +489,15 @@ private fun sharing(b: DeviceBridge?) {
             }
             block("Muse のアバター",info) {
                 if (connected && b != null) addView(btn("今すぐ同期") { b.requestAvatar() })
-                if (MuseAvatar.image != null) addView(btn("アイコン用に書き出す") {
-                    MuseAvatar.exportIcon(this@ControlActivity)
-                    toast("個人用 APK の画像をアプリ専用フォルダに一時保存しました")
-                })
+                MuseAvatar.image?.let { displayed ->
+                    addView(btn("アイコン用に書き出す") {
+                        val app = applicationContext
+                        LocalClient.load(this@ControlActivity, { MuseAvatar.exportIcon(app, displayed) }) { result ->
+                            if (result.isSuccess) toast("個人用 APK の画像をアプリ専用フォルダに一時保存しました")
+                            else toast("書き出せませんでした。現在の画像と空き容量を確認してください")
+                        }
+                    })
+                }
             }
             block("Muse からの依頼で自動送信", "オンにすると、ロック解除中は他のアプリを使用中でも、依頼ごとに背面カメラで1枚撮影、または概略位置を取得して自分の Muse チャットに送ります。送信前の確認はありません。") {
                 for (kind in AutoShare.kinds) {
@@ -409,7 +505,7 @@ private fun sharing(b: DeviceBridge?) {
                     val label = AutoShare.label(kind)
                     addView(btn(if (on) "$label の自動送信をオフ" else "$label の自動送信をオン", !on) {
                         if (on) {
-                            b?.cancelCapture()
+                            b?.cancelCapture(kind)
                             AutoShare.set(this@ControlActivity,kind,false)
                         } else enableAuto(kind)
                     })
@@ -441,14 +537,7 @@ private fun sharing(b: DeviceBridge?) {
             }
         }
         block("メモ帳","ここにあるテキストだけをMuseが読み書きできます。上書きや削除は許可しません。") {
-            addView(btn("保存したメモを見る") {
-                val files=File(filesDir,"shared_notes").listFiles()?.sortedBy { it.name }.orEmpty()
-                if (files.isEmpty()) toast("まだメモはありません")
-                else AlertDialog.Builder(context).setTitle("共有メモ").setItems(files.map { it.name }.toTypedArray()) { _,i ->
-                    AlertDialog.Builder(context).setTitle(files[i].name).setMessage(files[i].readText())
-                        .setPositiveButton("閉じる",null).show()
-                }.show()
-            })
+            addView(btn("保存したメモを見る") { showNotes() })
         }
         block("ペアリング", if (paired) "この端末は登録済みです。" else "この端末は未登録です。") {
             addView(btn("接続設定を開く") { pair() })
@@ -456,17 +545,8 @@ private fun sharing(b: DeviceBridge?) {
             if (paired || File(filesDir,"musegadget/sdk_token").exists()) addView(btn("端末の登録情報を消去") {
                 if (GadgetService.lastState !in setOf("stopped","error")) toast("先にホームで停止してください")
                 else confirm("端末内の登録を解除","接続情報とトークンを消去します。Muse 側の登録解除・失効は別途行ってください。","消去") {
-                    MuseAvatar.clear(this@ControlActivity)
-                    AutoShare.reset(this@ControlActivity)
-                    Thread {
-                        val success=runCatching {
-                            Startup.ensurePython(applicationContext)
-                            com.chaquo.python.Python.getInstance().getModule("androidtv.pairing").callAttr("reset_pairing",filesDir.absolutePath)
-                            val f=File(filesDir,"musegadget/sdk_token")
-                            !f.exists() || f.delete()
-                        }.getOrDefault(false)
-                        runOnUiThread { toast(if (success) "消去しました" else "消去できませんでした"); goto(0) }
-                    }.start()
+                    if (GadgetService.forgetRegistration(this@ControlActivity)) goto(0)
+                    else toast("先にホームで停止してから再度お試しください")
                 }
             })
         }
@@ -479,13 +559,31 @@ private fun sharing(b: DeviceBridge?) {
         }
     }
 
+    private fun showNotes() {
+        val notes = SharedNotes(File(filesDir, "shared_notes"))
+        LocalClient.load(this, notes::names) { result ->
+            if (page != 2) return@load
+            val names = result.getOrNull() ?: return@load toast("メモの一覧を取得できませんでした")
+            if (names.isEmpty()) return@load toast("まだメモはありません")
+            AlertDialog.Builder(this).setTitle("共有メモ").setItems(names.toTypedArray()) { _, i ->
+                LocalClient.load(this, { notes.read(names[i]) }) show@{ read ->
+                    if (page != 2) return@show
+                    val body = read.getOrNull() ?: return@show toast("メモを読み込めませんでした")
+                    AlertDialog.Builder(this).setTitle(names[i]).setMessage(body)
+                        .setPositiveButton("閉じる", null).show()
+                }
+            }.show()
+        }
+    }
+
     private fun notificationSettings() = startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
 
     private fun message() {
+        val ticket = bridge?.review ?: return
         val input=Ui.field(this,"Museへのメッセージ",true)
         AlertDialog.Builder(this).setTitle("Muse に送る").setView(input).setPositiveButton("送信") { _,_ ->
             val text=input.text.toString().trim()
-            if (text.length in 1..2000) send(text) else toast("1〜2000文字で入力してください")
+            if (text.length in 1..2000) send(ticket, text) else toast("1〜2000文字で入力してください")
         }.setNegativeButton("戻る",null).show()
     }
 
@@ -494,10 +592,13 @@ private fun sharing(b: DeviceBridge?) {
         getSystemService(NotificationManager::class.java).cancel(4)
         refresh()
     }
-    private fun send(text:String, jpeg:ByteArray?=null) {
+    private fun send(ticket: DeviceBridge.Review, text:String, jpeg:ByteArray?=null, kind: String? = null) {
         val b=bridge
-        if (!connected || b == null) { toast("Muse に接続してください"); return }
-        b.post(text,jpeg) { ok -> toast(if (ok) "Muse が受け付けました" else "送信を確認できません。再送前に Muse を確認してください") }
+        if (b == null || !b.canShare(ticket)) return toast("接続状態が変わりました。内容をもう一度確認してください")
+        b.post(ticket, text, jpeg) { ok ->
+            toast(if (ok) "Muse が受け付けました" else "送信を確認できません。再送前に Muse を確認してください")
+        }
+        if (kind != null && b.request == kind) clearRequest()
     }
 
     private fun enableAuto(kind: String) {
@@ -505,6 +606,7 @@ private fun sharing(b: DeviceBridge?) {
         if (!GadgetService.notificationsVisible(this)) { toast("自動送信の通知を許可してください"); notificationSettings(); return }
         val perm = AutoShare.permission(kind)
         if (checkSelfPermission(perm) != PackageManager.PERMISSION_GRANTED) {
+            pendingAuto = kind
             requestPermissions(arrayOf(perm), if (kind == "camera") 21 else 22)
             return
         }
@@ -512,66 +614,113 @@ private fun sharing(b: DeviceBridge?) {
         if (bridge?.request == kind) clearRequest()
         refresh()
     }
+    private var pendingAuto: String? = null
+    private var pendingReview: DeviceBridge.Review? = null
+    private var cameraReview: DeviceBridge.Review? = null
+
     private fun capture() {
+        val b = bridge
+        if (b == null || !b.canShare(b.review)) return toast("先に Muse に接続してください")
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            AutoShare.set(this, "camera", false)
+            pendingReview = b.review
             requestPermissions(arrayOf(Manifest.permission.CAMERA),14)
             return
         }
-        if (!connected) { toast("先に Muse に接続してください"); return }
-        startActivityForResult(Intent(MediaStore.ACTION_IMAGE_CAPTURE),12)
+        val intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE)
+        if (intent.resolveActivity(packageManager) == null) return toast("撮影できるカメラアプリがありません")
+        cameraReview = b.review
+        try { startActivityForResult(intent,12) }
+        catch (_: RuntimeException) {
+            cameraReview = null
+            toast("カメラアプリを起動できませんでした。権限と設定を確認してください")
+        }
     }
     @Deprecated("Legacy Activity API")
     override fun onActivityResult(code:Int,result:Int,data:Intent?) {
         super.onActivityResult(code,result,data)
-        if (code!=12 || result!=RESULT_OK) return
+        if (code != 12) return
+        val ticket = cameraReview
+        cameraReview = null
+        if (result != RESULT_OK || isFinishing || isDestroyed) return
+        if (ticket == null || bridge?.canShare(ticket) != true)
+            return toast("画面や接続状態が変わったため、写真の共有を中止しました")
         @Suppress("DEPRECATION")
-        val image=data?.extras?.get("data") as? Bitmap ?: run { toast("プレビューを取得できません"); return }
+        val image = runCatching { data?.extras?.get("data") as? Bitmap }.getOrNull()
+            ?: return toast("プレビューを取得できません")
         val preview=ImageView(this).apply { setImageBitmap(image); adjustViewBounds=true }
         AlertDialog.Builder(this).setTitle("この写真を Muse に送りますか？").setView(preview)
             .setPositiveButton("送信") { _,_ ->
-                val out=ByteArrayOutputStream()
-                if (image.compress(Bitmap.CompressFormat.JPEG,90,out)) {
-                    send("端末で撮影した写真です。内容を教えてください。",out.toByteArray())
-                    if (bridge?.request=="camera") clearRequest()
+                LocalClient.load(this, {
+                    val out = ByteArrayOutputStream()
+                    check(image.compress(Bitmap.CompressFormat.JPEG,90,out))
+                    out.toByteArray()
+                }) { result ->
+                    val jpeg = result.getOrNull() ?: return@load toast("写真の準備に失敗しました")
+                    send(ticket, "端末で撮影した写真です。内容を教えてください。", jpeg, "camera")
                 }
             }.setNegativeButton("戻る",null).show()
     }
 
     private var locating: CancellationSignal? = null
     private fun location() {
-        if (!connected) { toast("先に Muse に接続してください"); return }
+        val b = bridge
+        if (b == null || !b.canShare(b.review)) return toast("先に Muse に接続してください")
+        val ticket = b.review
         if (checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION)!=PackageManager.PERMISSION_GRANTED) {
+            AutoShare.set(this, "location", false)
+            pendingReview = ticket
             requestPermissions(arrayOf(Manifest.permission.ACCESS_COARSE_LOCATION),13)
             return
         }
         val lm=getSystemService(LocationManager::class.java)
         if (!lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) { toast("ネットワーク位置情報を利用できません"); return }
         fun review(loc: android.location.Location?) {
-            if (isFinishing || isDestroyed || DeviceBridge.dashboard.get() !== this) return
-            if (loc==null || SystemClock.elapsedRealtimeNanos()-loc.elapsedRealtimeNanos > 300_000_000_000L) {
-                toast("最近の位置を取得できませんでした"); return
-            }
-            val approx=String.format(Locale.ROOT,"おおよその緯度 %.2f、経度 %.2f（精度 約%.0f m）",loc.latitude,loc.longitude, maxOf(loc.accuracy,1000f))
+            if (isFinishing || isDestroyed || DeviceBridge.dashboard.get() !== this || !b.canShare(ticket)) return
+            val approx = AutoShare.approximate(loc) ?: return toast("最近の位置を取得できませんでした")
             confirm("位置を Muse に送りますか？",approx,"今回だけ送る") {
-                send(approx)
-                if (bridge?.request=="location") clearRequest()
+                send(ticket, approx, kind = "location")
             }
         }
         if (Build.VERSION.SDK_INT >= 30) {
             locating?.cancel()
-            locating=CancellationSignal()
+            val current = CancellationSignal()
+            locating = current
             toast("現在地を確認しています")
-            lm.getCurrentLocation(LocationManager.NETWORK_PROVIDER,locating,mainExecutor,::review)
+            lm.getCurrentLocation(LocationManager.NETWORK_PROVIDER,current,mainExecutor) { result ->
+                if (locating === current && !current.isCanceled) {
+                    locating = null
+                    review(result)
+                }
+            }
         } else review(lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER))
     }
-    override fun onStop() { locating?.cancel(); super.onStop() }
+    override fun onStop() { locating?.cancel(); locating = null; super.onStop() }
     override fun onRequestPermissionsResult(code:Int,perms:Array<out String>,results:IntArray) {
         super.onRequestPermissionsResult(code,perms,results)
-        if (code==11) GadgetService.start(this)
-        if (code in listOf(14,21,22) && results.firstOrNull()==PackageManager.PERMISSION_GRANTED) {
-            if (code==14) capture() else enableAuto(if (code==21) "camera" else "location")
+        if (isFinishing || isDestroyed) return
+        if (code == 11) { GadgetService.start(this); return }
+        val kind = when (code) {
+            14, 21 -> "camera"
+            13, 22 -> "location"
+            else -> return
         }
-        if (code==13 && results.firstOrNull()==PackageManager.PERMISSION_GRANTED) location()
+        val auto = pendingAuto
+        val ticket = pendingReview
+        pendingAuto = null
+        pendingReview = null
+        if (perms.firstOrNull() != AutoShare.permission(kind) ||
+            results.firstOrNull() != PackageManager.PERMISSION_GRANTED) {
+            return toast("${AutoShare.label(kind)} の権限が必要です。設定から変更できます")
+        }
+        try {
+            when {
+                code >= 21 && auto == kind -> enableAuto(kind)
+                code < 21 && ticket != null && bridge?.canShare(ticket) == true ->
+                    if (code == 14) capture() else location()
+                else -> toast("画面や接続状態が変わりました。もう一度選択してください")
+            }
+        } catch (_: RuntimeException) { toast("権限と端末の設定を確認してください") }
     }
 }
 

@@ -11,13 +11,17 @@ import android.os.Handler
 import android.os.Looper
 import com.chaquo.python.Python
 import org.json.JSONObject
+import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** Python calls [onEvent] with one JSON event at a time (state, response, transcript, transcript_done, working, flushed). */
 fun interface CallListener { fun onEvent(json: String) }
 
 /** Runs one call to the end. Tests swap in a fake so nothing connects to Muse. */
 interface CallEngine {
+    /** A stale call screen must not open the microphone while its service is disconnected. */
+    fun available(): Boolean = true
     /** Blocks until the call ends; returns {"ok":true,"reason":r} or {"ok":false,"error":e}. Worker thread only. */
     fun run(audio: CallAudio, listener: CallListener, optionsJson: String): JSONObject
     /** Ask the running call to end; true once the engine took the request. Never call from the main thread. */
@@ -25,6 +29,7 @@ interface CallEngine {
 }
 
 object PythonCallEngine : CallEngine {
+    override fun available(): Boolean = GadgetService.lastState == "connected"
     private fun voice() = Python.getInstance().getModule("androidtv.voice")
 
     /** Set once Python is up (inside [run]); until then there is nothing to stop and Python must not be touched. */
@@ -52,19 +57,19 @@ object CallSession {
     @Volatile var permissionCheck: (Context) -> Boolean =
         { it.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED }
 
-    private val lock = Any()
+    private val lock = Object()
     private val main = Handler(Looper.getMainLooper())
     private val observers = CopyOnWriteArrayList<() -> Unit>()
 
     @Volatile var state: String = "idle"; private set
     @Volatile var endMessage: String? = null; private set
-    /** hung_up, remote_end, remote_stop, idle_timeout, overall_timeout, a local reason from [hangUp], no_mic (start refused), or "error". */
+    /** A remote, timeout or local stop reason; no_mic or not_connected on a refused start; error on failure. */
     @Volatile var endReason: String? = null; private set
     @Volatile var transcript: String = ""; private set
 
     // All below guarded by lock.
     private var runActive = false
-    private var generation = 0
+    private var generation = ""
     private var ready = false
     private var working = false
     private var localReason: String? = null
@@ -82,14 +87,14 @@ object CallSession {
     }
     private var watching = false
 
-    /** True while a call runs and nobody has hung up; the device watch and the service's microphone state follow it. */
-    internal fun isLive(): Boolean = synchronized(lock) { runActive && localReason == null }
+    /** A notification can outlive the process, so a counter starting at one would be unsafe on restart. */
+    internal fun liveCallId(): String? = synchronized(lock) { generation.takeIf { runActive && localReason == null } }
 
     /** Level-triggered: the posted block reads the state when it runs, so a stale "off" cannot undo a newer call. */
     private fun watchDevices(app: Context) {
         val audio = app.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
         main.post {
-            val on = isLive()
+            val on = liveCallId() != null
             if (on == watching) return@post
             watching = on
             if (on) audio.registerAudioDeviceCallback(deviceCallback, main) else audio.unregisterAudioDeviceCallback(deviceCallback)
@@ -104,21 +109,33 @@ object CallSession {
 
     fun isActive(): Boolean = synchronized(lock) { runActive }
 
-    private fun changed() { main.post { observers.forEach { it() } } }
+    private val refreshPending = AtomicBoolean()
+    private fun changed() {
+        if (observers.isEmpty() || !refreshPending.compareAndSet(false, true)) return
+        main.post {
+            refreshPending.set(false)
+            observers.forEach { it() }
+        }
+    }
 
     /**
      * Start a call. False when one is in progress (or its engine run has not finished), the microphone is not allowed, or
-     * there is none by the rule every voice entry uses ([Hardware.micAvailable]): then the call ends before it begins, with
-     * the needs-a-microphone text as its message.
+     * no microphone is available or the service has disconnected while the screen was open.
      */
     fun start(context: Context): Boolean {
         val app = context.applicationContext
         if (!permissionCheck(app)) return false
-        if (!Hardware.micAvailable(app)) {
+        val target = engine
+        val refusal = when {
+            !Hardware.micAvailable(app) -> "no_mic" to R.string.chat_call_needs_mic
+            !target.available() -> "not_connected" to R.string.call_start_service_hint
+            else -> null
+        }
+        if (refusal != null) {
             synchronized(lock) {
                 if (runActive) return false
-                endReason = "no_mic"
-                endMessage = app.getString(R.string.chat_call_needs_mic)
+                endReason = refusal.first
+                endMessage = app.getString(refusal.second)
                 state = "ended"
             }
             changed()
@@ -126,11 +143,11 @@ object CallSession {
         }
         val fullDuplex = false
         val options = JSONObject().put("full_duplex", fullDuplex).toString()
-        val token: Int
+        val token = UUID.randomUUID().toString()
         synchronized(lock) {
             if (runActive) return false
             runActive = true
-            token = ++generation
+            generation = token
             appContext = app
             ready = false; working = false; localReason = null; audio = null
             responses.clear()
@@ -140,7 +157,7 @@ object CallSession {
         changed()
         watchDevices(app)
         GadgetService.callStateChanged()
-        Thread({ runCall(app, options, token) }, "muse-call").start()
+        Thread({ runCall(app, options, token, target) }, "muse-call").start()
         return true
     }
 
@@ -148,17 +165,18 @@ object CallSession {
      * End the call now. Returns at once: the reason and the "ended" state are recorded here, and the
      * microphone is released and the engine asked to stop on other threads. The first local reason wins.
      */
-    fun hangUp(reason: String = "hung_up") {
+    fun hangUp(reason: String = "hung_up", expectedCallId: String? = null) {
         val a: CallAudio?
         val app: Context
         synchronized(lock) {
-            if (!runActive || localReason != null) return
+            if (!runActive || localReason != null || (expectedCallId != null && expectedCallId != generation)) return
             localReason = reason
             a = audio
             app = appContext ?: return
             endReason = reason
             endMessage = messageFor(app, reason)
             state = "ended"
+            lock.notifyAll()
         }
         changed()
         watchDevices(app)
@@ -167,30 +185,37 @@ object CallSession {
         if (a != null) Thread({ try { a.close() } catch (_: Throwable) { } }, "muse-call-close").start()
     }
 
-    private fun runCall(app: Context, options: String, token: Int) {
-        val poll = Thread({ pollLoop(token) }, "muse-call-poll").apply { isDaemon = true }
-        synchronized(lock) { poller = poll }
-        poll.start()
+    private fun runCall(app: Context, options: String, token: String, target: CallEngine) {
+        val poll = Thread({ pollLoop(target) }, "muse-call-poll").apply { isDaemon = true }
         var result: JSONObject? = null
         var a: CallAudio? = null
         try {
             a = audioFactory(app)
             val skip = synchronized(lock) { audio = a; localReason != null }
-            if (skip) { a.close() }
-            else if (!a.start()) { result = JSONObject().put("ok", false).put("error", app.getString(R.string.call_audio_failed)) }
-            else if (synchronized(lock) { localReason != null }) { /* hung up while the audio started */ }
-            else result = engine.run(a, CallListener { handle(it, token) }, options)
+            if (!skip && !a.start()) {
+                result = JSONObject().put("ok", false).put("error", app.getString(R.string.call_audio_failed))
+            } else if (synchronized(lock) {
+                if (localReason == null && a.isActive()) poller = poll
+                poller === poll
+            }) {
+                poll.start()
+                result = target.run(a, CallListener { handle(it, token) }, options)
+            }
         } catch (e: Throwable) {
             android.util.Log.w("CallSession", "call failed: ${e.javaClass.simpleName}")   // the class name only, never its message
             result = JSONObject().put("ok", false)
                 .put("error", "通話に失敗しました")   // never the exception's class name
         } finally {
+            synchronized(lock) { poller = null; lock.notifyAll() }
             try { a?.close() } catch (_: Throwable) { }
+            // The engine's hang-up targets its current call. Never let a delayed request
+            // from this call reach the next one. Only this worker waits, never the UI.
+            poll.join()
         }
         finish(app, result, token)
     }
 
-    private fun finish(app: Context, result: JSONObject?, token: Int) {
+    private fun finish(app: Context, result: JSONObject?, token: String) {
         synchronized(lock) {
             if (token != generation) return
             val local = localReason
@@ -207,6 +232,7 @@ object CallSession {
                 message = when (error) {
                     "Not connected to Muse" -> app.getString(R.string.call_start_service_hint)
                     "Microphone stopped" -> app.getString(R.string.call_end_mic_lost)
+                    app.getString(R.string.call_audio_failed) -> error
                     "A call is already in progress" -> "すでに通話中です"
                     "Muse didn't pick up in time" -> "時間内に応答がありませんでした"
                     else -> "通話できませんでした。Muse の接続とマイクを確認してください。"
@@ -217,7 +243,6 @@ object CallSession {
             state = "ended"
             runActive = false
             audio = null
-            poller?.interrupt(); poller = null
         }
         changed()
         watchDevices(app)
@@ -228,16 +253,18 @@ object CallSession {
         "remote_end", "remote_stop" -> R.string.call_end_remote
         "idle_timeout" -> R.string.call_end_idle
         "overall_timeout" -> R.string.call_end_limit
-        "mic_lost" -> R.string.call_end_mic_lost
+        "mic_lost", "capture_failed" -> R.string.call_end_mic_lost
+        "playback_failed" -> R.string.call_audio_failed
         "service_stopped" -> R.string.call_end_service_stopped
         else -> R.string.call_state_ended
     })
 
-    private fun handle(json: String, token: Int) {
+    private fun handle(json: String, token: String) {
         val e = try { JSONObject(json) } catch (_: Exception) { return }
         synchronized(lock) {
             if (token != generation || !runActive || localReason != null) return
-            when (e.optString("type")) {
+            val type = e.optString("type")
+            when (type) {
                 "state" -> if (e.optString("state") == "ready") ready = true
                 "response" -> responses.getOrPut(e.optString("response_id")) { StringBuilder() }
                 "transcript" -> responses.getOrPut(e.optString("response_id")) { StringBuilder() }.append(e.optString("text"))
@@ -245,8 +272,12 @@ object CallSession {
                 "working" -> working = e.optBoolean("working")
                 else -> return
             }
-            transcript = responses.values.map { it.toString().trim() }.filter { it.isNotEmpty() }.joinToString("\n\n")
-            state = derive(audio?.pendingPlayback() ?: 0)
+            val next = derive(audio?.pendingPlayback() ?: 0)
+            if (type == "transcript" || type == "transcript_done") {
+                transcript = responses.values.asSequence().map { it.toString().trim() }
+                    .filter { it.isNotEmpty() }.joinToString("\n\n")
+            } else if (next == state) return
+            state = next
         }
         changed()
     }
@@ -258,26 +289,33 @@ object CallSession {
         else -> "listening"
     }
 
-    /** Every 100 ms: derive speaking from playback; once a hang-up is recorded, send it to the engine until it is accepted. */
-    private fun pollLoop(token: Int) {
-        var delivered = false
-        try {
-            while (true) {
-                Thread.sleep(100)
-                val update: Boolean
-                synchronized(lock) {
-                    if (token != generation || !runActive) return
-                    val next = if (localReason != null) state else derive(audio?.pendingPlayback() ?: 0)
-                    update = next != state
-                    state = next
+    /** Monitor audio even while the engine is connecting and has not begun reading frames. */
+    private fun pollLoop(target: CallEngine) {
+        while (true) {
+            var failure: String? = null
+            var update = false
+            val send = synchronized(lock) {
+                if (poller !== Thread.currentThread()) return
+                if (localReason == null) {
+                    failure = audio?.stopReason
+                    if (failure == null) {
+                        val next = derive(audio?.pendingPlayback() ?: 0)
+                        update = next != state
+                        state = next
+                    }
                 }
-                if (update) changed()
-                if (!delivered) {
-                    val send = synchronized(lock) { token == generation && runActive && localReason != null }
-                    if (send) delivered = try { engine.hangUp() } catch (_: Exception) { false }
-                }
+                localReason != null
             }
-        } catch (_: InterruptedException) { }
+            if (update) changed()
+            failure?.let { hangUp(it) }
+            if (send && try { target.hangUp() } catch (_: Exception) { false }) return
+            synchronized(lock) {
+                if (poller !== Thread.currentThread()) return
+                // Wake immediately for the first hang-up. If the engine is not ready,
+                // retry at the playback monitor cadence.
+                if (send || localReason == null) lock.wait(100)
+            }
+        }
     }
 }
 

@@ -14,6 +14,8 @@
 
 """One control session with a Muse VM.
 
+MuseDroid changes include streaming binary responses and expiring queued commands.
+
 Opens a WebSocket to ``/v1/noise`` with the per-VM bearer in an Authorization
 header, runs the Noise XX handshake, then opens a long-lived ``POST
 /api/gadget/control`` stream on the VM's Gadget API service. Both directions
@@ -260,11 +262,24 @@ class LinkSession:
         self._registration_changed = asyncio.Event()
         self._registration_error: Exception | None = None
         self._closed = False
+        self.command_limit_ms: int | None = None
+        self.on_closed: Callable[[], None] | None = None
         self._used = False
         self.registered_at: float | None = None
         # The Muse's name, read once after the session registers. None until
         # then, or when the VM doesn't answer with one.
         self.muse_name: str | None = None
+
+    def _mark_closed(self):
+        """Invalidate in-flight Android work before the potentially slow WebSocket close."""
+        self._running = False
+        self._closed = True
+        notify, self.on_closed = self.on_closed, None
+        if notify is not None:
+            try:
+                notify()
+            except Exception:
+                log.warning("could not notify device of session end")
 
     async def run(self, stop: asyncio.Event) -> Outcome:
         if self._used:
@@ -293,8 +308,7 @@ class LinkSession:
                 return Outcome.STOPPED
             return reader.result()
         finally:
-            self._running = False
-            self._closed = True
+            self._mark_closed()
             self.registered.clear()
             self.chat_subscribed.clear()
             self._transport_ready.set()
@@ -803,8 +817,7 @@ class LinkSession:
                 return result
             except BaseException:
                 # Delivery is now ambiguous; never reuse this cipher state.
-                self._closed = True
-                self._running = False
+                self._mark_closed()
                 for request in self._requests.values():
                     request.fail(ConnectionError("send failed"))
                 for stream in self._streams.values():
@@ -900,7 +913,7 @@ class LinkSession:
         invoke_id = message.get("id")
         command = message.get("command") or ""
         params = message.get("params") if isinstance(message.get("params"), dict) else {}
-        timeout_ms = message.get("timeout_ms") or None
+        timeout_ms = message.get("timeout_ms")
         if not invoke_id:
             return
         if not isinstance(command, str):
@@ -914,15 +927,25 @@ class LinkSession:
             log.info("%s %s in 0 ms", shown, describe_result(result))
             await self.send({"method": "link.result", "id": invoke_id, **result})
             return
-        await self._invokes.acquire()
         started = time.monotonic()
+        await self._invokes.acquire()
         guard = self._owner_guard
 
         def run_owned():
             # When it starts, not when it was queued (a busy pool holds it): never for a pairing that's gone.
-            if guard is not None and not guard():
+            if (guard is not None and not guard()) or self._closed:
                 return _NOT_RUN
-            return self._run_command(command, params, timeout_ms)
+            # A cancelled waiter does not cancel shielded work. Count time in both queues.
+            remaining = timeout_ms
+            if remaining is not None and type(remaining) is not int:
+                return {"ok": False, "error": "invalid command timeout"}
+            if self.command_limit_ms is not None:
+                remaining = self.command_limit_ms if remaining is None else min(remaining, self.command_limit_ms)
+            if remaining is not None:
+                remaining -= int((time.monotonic() - started) * 1000)
+                if remaining <= 0:
+                    return {"ok": False, "error": "command expired before execution"}
+            return self._run_command(command, params, remaining)
         try:
             worker = asyncio.get_running_loop().run_in_executor(None, run_owned)
         except BaseException:
@@ -941,7 +964,7 @@ class LinkSession:
             # slot until it really finishes, including across service reconnects.
             result = await asyncio.shield(worker)
             if result is _NOT_RUN:
-                log.info("%s not run: this session's pairing is gone", shown)
+                log.info("%s not run: session or pairing ended", shown)
                 return
             summary = describe_result(result)
             # Validate JSON before leaving the callback boundary. Sending

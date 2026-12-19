@@ -10,6 +10,8 @@ import kotlin.math.*
 class AvatarView(c: Context) : View(c) {
     var mode = "stopped"
     private val brush = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val portraitPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val portraitBounds = RectF()
     private val eyes = floatArrayOf(-18f,18f)
     private val glows = listOf(0xff474981.toInt(),0xff26675e.toInt()).map {
         RadialGradient(0f,0f,73f,it,0x0010121D,Shader.TileMode.CLAMP)
@@ -26,7 +28,8 @@ class AvatarView(c: Context) : View(c) {
             val h = factor * face.height
             val x = (width-w)/2f
             val y = (height-h)/2f
-            g.drawBitmap(face, null, RectF(x,y,x+w,y+h), Paint(Paint.FILTER_BITMAP_FLAG))
+            portraitBounds.set(x, y, x + w, y + h)
+            g.drawBitmap(face, null, portraitBounds, portraitPaint)
             return
         }
         val scale = min(width / 334f, height / 148f)

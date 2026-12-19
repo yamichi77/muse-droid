@@ -46,6 +46,27 @@ class ResampleTest {
         assertTrue(whole.contentEquals(parts))
     }
 
+    @Test fun partialReadsPreservePhaseAndIgnoreUnfilledBufferTail() {
+        val chunks = listOf(1, 0, 17, 1919, 1920, 2, 7, 63, 11)
+        val input = ShortArray(chunks.sum()) { (it * 5719).toShort() }
+        val expected = Resample.down48to24(input)
+        val stream = Downsampler48to24()
+        val buf = ShortArray(1920) { 123 }
+        val frame = ShortArray(960)
+        val result = ShortArray(expected.size)
+        var start = 0
+        var written = 0
+        for (count in chunks) {
+            input.copyInto(buf, 0, start, start + count)
+            val n = stream.processInto(buf, count, frame)
+            frame.copyInto(result, written, 0, n)
+            start += count
+            written += n
+            assertEquals(start / 2, written)
+        }
+        assertTrue(expected.contentEquals(result))
+    }
+
     @Test fun linearScalesLengthByTheRateRatio() {
         assertEquals(2000, Resample.linear(ShortArray(1000), 24000, 48000).size)
         assertEquals(1000, Resample.linear(ShortArray(1000), 24000, 24000).size)

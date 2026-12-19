@@ -66,6 +66,26 @@ class Keypad : Activity() {
                         else -> android.view.View.NO_ID
                     }
                     setOnClickListener{ press(key) }
+                    if (key in listOf("1", "2") && intent.getBooleanExtra("delayFirstTap", false)) {
+                        accessibilityDelegate = object : android.view.View.AccessibilityDelegate() {
+                            private var delayed = false
+                            private var missingAcks = 2
+                            override fun performAccessibilityAction(host: android.view.View, action: Int, args: Bundle?): Boolean {
+                                if (action == android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK) {
+                                    if (key == "1" && !delayed) {
+                                        delayed = true
+                                        android.os.SystemClock.sleep(950)
+                                    }
+                                    if (key == "2" && missingAcks > 0) {
+                                        missingAcks--
+                                        super.performAccessibilityAction(host, action, args)
+                                        return false // The click took effect but was not acknowledged.
+                                    }
+                                }
+                                return super.performAccessibilityAction(host, action, args)
+                            }
+                        }
+                    }
                 }
                 keys[key]=b
                 group.addView(b,LinearLayout.LayoutParams(0,-1,1f))

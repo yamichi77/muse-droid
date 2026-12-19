@@ -12,30 +12,34 @@ import kotlin.math.sin
  * Nyquist. History is kept across calls, so chunk boundaries do not matter. Not thread safe.
  */
 class Downsampler48to24 {
-    private val taps = lowpassTaps(TAPS, 0.45)
-    private val history = ShortArray(TAPS - 1)
+    // First TAPS-1 values are the previous chunk's tail. Reuse the rest for the next read.
+    private var samples = ShortArray(TAPS - 1)
     private var phase = 1
 
-    fun process(input: ShortArray): ShortArray {
-        val samples = ShortArray(history.size + input.size)
-        history.copyInto(samples)
-        input.copyInto(samples, history.size)
-        val count = samples.size - (TAPS - 1)
-        val out = ArrayList<Short>(input.size / 2 + 1)
+    fun process(input: ShortArray): ShortArray =
+        ShortArray((input.size + 1 - phase) / 2).also { processInto(input, input.size, it) }
+
+    /** Consume only valid samples from an AudioRecord read, including odd and short reads. */
+    fun processInto(input: ShortArray, count: Int, out: ShortArray): Int {
+        require(count in 0..input.size && out.size >= (count + 1 - phase) / 2)
+        if (samples.size < count + TAPS - 1) samples = samples.copyOf(count + TAPS - 1)
+        input.copyInto(samples, TAPS - 1, 0, count)
+        var written = 0
         var i = phase
         while (i < count) {
             var acc = 0.0
             for (k in 0 until TAPS) acc += taps[k] * samples[i + k]
-            out.add(acc.roundToInt().coerceIn(-32768, 32767).toShort())
+            out[written++] = acc.roundToInt().coerceIn(-32768, 32767).toShort()
             i += 2
         }
-        phase = Math.floorMod(phase - count, 2)
-        samples.copyInto(history, 0, samples.size - history.size, samples.size)
-        return out.toShortArray()
+        phase = i - count
+        samples.copyInto(samples, 0, count, count + TAPS - 1)
+        return written
     }
 
     private companion object {
         const val TAPS = 64
+        val taps = lowpassTaps(TAPS, 0.45)
 
         // Reversed so the oldest-first window lines up with taps[0] on its newest sample's mirror.
         fun lowpassTaps(count: Int, cutoff: Double): DoubleArray {

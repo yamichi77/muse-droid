@@ -25,7 +25,7 @@ try {
     & .\gradlew.bat --max-workers=3 --console plain @tasks
     if ($LASTEXITCODE) { throw "Build failed ($LASTEXITCODE)" }
     $apk = "$project\app\build\outputs\apk\release\app-release.apk"
-    $tools = "$env:ANDROID_HOME\build-tools\35.0.0"
+    $tools = "$env:ANDROID_HOME\build-tools\36.0.0"
     & "$tools\apksigner.bat" verify --verbose $apk
     if ($LASTEXITCODE) { throw 'Invalid APK signature.' }
     & "$tools\zipalign.exe" -c -P 16 4 $apk

@@ -23,32 +23,53 @@ class SensorHub(private val context: Context, private val emit: (String, JSONObj
     private val samples = mutableMapOf<Int, Pair<Long, FloatArray>>()
     private var battery = JSONObject()
     private val handler = Handler(Looper.getMainLooper())
+    private var sampling = false
+    private val stopSampling = Runnable {
+        manager.unregisterListener(this)
+        sampling = false
+    }
     private val types = mapOf(Sensor.TYPE_LIGHT to "light_lux", Sensor.TYPE_PROXIMITY to "proximity_cm",
                              Sensor.TYPE_ACCELEROMETER to "acceleration_m_s2", Sensor.TYPE_AMBIENT_TEMPERATURE to "ambient_c")
+    private fun batterySnapshot(intent: Intent): JSONObject {
+        val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+        val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+        val current = JSONObject()
+        if (scale > 0 && level >= 0) current.put("percent", 100.0 * level / scale)
+        current.put("plugged", intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0)
+        if (intent.hasExtra(BatteryManager.EXTRA_TEMPERATURE))
+            current.put("temperature_c", intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) / 10.0)
+        return current
+    }
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
-            val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
-            val current = JSONObject()
-            if (scale > 0 && level >= 0) current.put("percent", 100.0 * level / scale)
-            current.put("plugged", intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0)
-            if (intent.hasExtra(BatteryManager.EXTRA_TEMPERATURE)) current.put("temperature_c", intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) / 10.0)
+            val current = batterySnapshot(intent)
             if (battery.length() > 0 && battery.optBoolean("plugged") != current.optBoolean("plugged")) emit("power.changed", current)
             if (current.has("percent") && current.optDouble("percent") <= 15 && battery.optDouble("percent", 100.0) > 15) emit("battery.low", current)
             battery = current
         }
     }
     init {
-        // BATTERY_CHANGED is a system-only sticky broadcast, valid on API 24+.
-        context.registerReceiver(receiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        // The initial callback can arrive after the first status request. Seed silently from
+        // the same sticky broadcast returned at registration, without an extra Binder call.
+        context.registerReceiver(receiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))?.let {
+            battery = batterySnapshot(it)
+        }
     }
     fun available(): JSONArray = JSONArray(types.filterKeys { manager.getDefaultSensor(it) != null }.values.toList())
     fun sample() {
-        for (type in types.keys) manager.getDefaultSensor(type)?.let { manager.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL) }
-        handler.postDelayed({ manager.unregisterListener(this) }, 1000)
+        // A burst shares one registration. An older timer must not cut off a newer read.
+        if (sampling) handler.removeCallbacks(stopSampling)
+        else {
+            for (type in types.keys) manager.getDefaultSensor(type)?.let {
+                manager.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL, handler)
+            }
+            sampling = true
+        }
+        handler.postDelayed(stopSampling, 1000)
     }
     fun snapshot(): JSONObject {
-        val result = JSONObject().put("battery", JSONObject(battery.toString())).put("available", available())
+        // The receiver always replaces the battery snapshot. It never mutates a published one.
+        val result = JSONObject().put("battery", battery).put("available", available())
         for ((type, sample) in samples) {
             result.put(types.getValue(type), JSONObject().put("values", JSONArray(sample.second.toList()))
                 .put("age_ms", SystemClock.elapsedRealtime() - sample.first))
@@ -67,8 +88,8 @@ class SensorHub(private val context: Context, private val emit: (String, JSONObj
     }
     override fun onAccuracyChanged(sensor: Sensor, accuracy: Int) {}
     fun close() {
-        manager.unregisterListener(this)
-        handler.removeCallbacksAndMessages(null)
+        handler.removeCallbacks(stopSampling)
+        stopSampling.run()
         context.unregisterReceiver(receiver)
     }
 }

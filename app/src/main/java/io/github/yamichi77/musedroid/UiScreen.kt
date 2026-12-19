@@ -5,7 +5,14 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 
-/** Immutable descriptions only. Live accessibility nodes are held for one pass on the main thread. */
+/** The command protocol counts Unicode characters, while Android indexes UTF-16 units. */
+internal fun String.preview(limit: Int): String {
+    if (length <= limit) return this
+    if (length <= 2 * limit && codePointCount(0, length) <= limit) return this
+    return substring(0, offsetByCodePoints(0, limit))
+}
+
+/** Immutable descriptions only. Live accessibility nodes never outlive one sample and its action. */
 internal data class UiItem(
     val text: String, val label: String, val role: String, val view: String?, val bounds: Rect,
     val checked: Boolean?, val click: Boolean, val type: Boolean, val scroll: Boolean,
@@ -17,7 +24,7 @@ internal data class UiItem(
         if (scroll) actions.put("scroll")
         if (type) actions.put("type")
         return obj("id" to id, "actions" to actions).apply {
-            if (full || text.isNotEmpty()) put("text", text.take(160))
+            if (full || text.isNotEmpty()) put("text", text.preview(160))
             if (full || label.isNotEmpty()) put("label", label)
             if (full) {
                 put("role", role)
@@ -34,7 +41,10 @@ internal data class ButtonKey(val value: String, val byView: Boolean) {
         if (!item.plainButton) return false
         if (!byView) return value == item.text || value == item.label
         val resource = item.view ?: return false
-        return resource == value || resource.substringAfter(":id/") == value
+        if (resource == value) return true
+        val marker = ":id/"
+        val separator = resource.indexOf(marker)
+        return separator >= 0 && resource.length == separator + marker.length + value.length && resource.endsWith(value)
     }
 }
 
@@ -103,25 +113,33 @@ internal class ButtonSequence(params: JSONObject, first: UiScreen) {
     }
 
     fun observed(before: UiScreen, now: UiScreen, step: Int): Boolean {
-        // A key changing its own label or moving is not evidence that the output changed.
-        fun outputs(s: UiScreen) = s.items.filterNot { row -> keys.any { it.matches(row) } }
-            .map { it.text to it.label }
-        val old = outputs(before)
-        val current = outputs(now)
-        if (expectations == null) return old != current
-        val value = expectations.getString(step)
-        fun count(rows: List<Pair<String,String>>) = rows.count { it.first == value || it.second == value }
-        return count(current) > count(old)
+        // Preflight and intact() proved both screens contain the same unique keys. Skip
+        // those rows without re-resolving every label or copying all text into pairs.
+        fun outputs(screen: UiScreen) = screen.items.asSequence()
+            .filterNot { it.plainButton && buttons.containsValue(it) }
+        if (expectations != null) {
+            val value = expectations.getString(step)
+            fun count(screen: UiScreen) = outputs(screen).count { it.text == value || it.label == value }
+            return count(now) > count(before)
+        }
+        val current = outputs(now).iterator()
+        for (old in outputs(before)) {
+            if (!current.hasNext()) return true
+            val row = current.next()
+            if (old.text != row.text || old.label != row.label) return true
+        }
+        return current.hasNext()
     }
 }
 
 /** Keep only recent timing for the current window. A slow update raises the next wait limit. */
 internal class ReadTiming {
+    companion object { const val MAX_WAIT_MS = 800L }
     private var window = -1
     private var recentMs = 0L
 
     fun limit(windowId: Int): Long =
-        if (window != windowId) 260L else (recentMs * 2 + 64).coerceIn(180L, 800L)
+        if (window != windowId) 260L else (recentMs * 2 + 64).coerceIn(180L, MAX_WAIT_MS)
 
     fun record(windowId: Int, ms: Long) {
         recentMs = if (window != windowId) ms else maxOf(ms, recentMs * 3 / 4)

@@ -133,6 +133,27 @@ class _TransportAdapter:
         self._native.shutdown()
 
 
+class _PairingWrites:
+    """The SDK's provisioning worker can outlive the Bluetooth setup window."""
+
+    def __init__(self, native):
+        self._native = native
+        self._closing = threading.Event()
+        self._writing = threading.Lock()
+
+    def commit(self, commit, save):
+        with self._writing:
+            if self._closing.is_set() or not self._native.is_open():
+                return False
+            return commit(save)
+
+    def close(self):
+        self._closing.set()
+        # Drain an admitted local write before the next setup or removal can run.
+        with self._writing:
+            pass
+
+
 def run_pairing(transport, files_dir: str, sdk_token: str | None, timeout_s: int = 600) -> bool:
     """Open setup until the app pairs or the window closes. Blocking."""
     import logging
@@ -156,28 +177,35 @@ def run_pairing(transport, files_dir: str, sdk_token: str | None, timeout_s: int
     completed = threading.Event()
     native = transport
     transport = _TransportAdapter(transport)
+    writes = _PairingWrites(native)
+
+    def provision(credentials, commit):
+        # Verification may block on the network. Only the SDK's local commit is serialized.
+        return _verify_and_save(credentials, lambda save: writes.commit(commit, save),
+                                ident.setup_node_id, sdk_token)
+
     controller = SetupController(
         pairing=pairing,
         identity=ident,
         version=__version__,
         transport=transport,
         network=network,
-        provision=lambda credentials, commit: _verify_and_save(
-            credentials, commit, ident.setup_node_id, sdk_token),
+        provision=provision,
         on_complete=completed.set,
     )
     transport.attach_controller(controller)
     window = threading.Timer(timeout_s, transport.shutdown)
     window.daemon = True
     log.info("setup open for %ds as %s", timeout_s, ident.ble_name)
-    controller.start()
-    window.start()
     try:
+        controller.start()
+        window.start()
         deadline = time.monotonic() + timeout_s
         while not completed.wait(0.2):
             if not native.is_open() or time.monotonic() >= deadline:
                 break
     finally:
+        writes.close()
         window.cancel()
         if completed.is_set():
             # Mirror upstream's 1.5s shutdown delay so the phone reads auth_ok

@@ -15,6 +15,8 @@ internal class ActionEffects(context: Context) : View(context) {
         const val TRAIL_MS = 660L
         const val NUMBER_MS = 1150L
         const val CURSOR_MS = 1700L
+        private const val BURST_GAP_MS = 100L
+        private const val BURST_DRAW_MS = 80L
         private const val ROSE = 0xFFFF659F.toInt()
         private const val PETAL = 0xFFFFC4DD.toInt()
         private const val PLUM = 0xFF521837.toInt()
@@ -51,6 +53,22 @@ internal class ActionEffects(context: Context) : View(context) {
     }
     private var animate = true
     private val cursor = MusePointer()
+    private var burstUntil = 0L
+    private var nextDraw = Long.MAX_VALUE
+    private val redraw = Runnable {
+        nextDraw = Long.MAX_VALUE
+        invalidate()
+    }
+
+    private fun scheduleFrame(now: Long, at: Long = now) {
+        // Keep one wake-up even for static effects. A new tap can bring an idle fade forward
+        // but a burst must never keep postponing a frame that's already due.
+        val due = if (animate && now < burstUntil) minOf(now + BURST_DRAW_MS, burstUntil) else at
+        if (nextDraw <= due) return
+        if (nextDraw != Long.MAX_VALUE) removeCallbacks(redraw)
+        nextDraw = due
+        postOnAnimationDelayed(redraw, (due - now).coerceAtLeast(0L))
+    }
 
     init {
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
@@ -61,6 +79,7 @@ internal class ActionEffects(context: Context) : View(context) {
     fun show(effect: Effect, bounds: Rect, step: Int = 0) {
         val now = SystemClock.uptimeMillis()
         animate = ValueAnimator.areAnimatorsEnabled()
+        if (marks.isNotEmpty() && now - marks.last().start < BURST_GAP_MS) burstUntil = now + BURST_GAP_MS
         cursor.begin(now, animate)
         if (step == 1) marks.clear()
         // Repeated keys share one badge. Do not stack a dozen flashes on top of each other.
@@ -73,10 +92,14 @@ internal class ActionEffects(context: Context) : View(context) {
         }
         if (marks.size >= 12) marks.removeAt(0)
         marks.add(Mark(effect, Rect(bounds), now, numbers))
-        invalidate()
+        // Schedule the wave with the next frame. An immediate traversal barrier delays readback.
+        scheduleFrame(now)
     }
 
     fun clear() {
+        removeCallbacks(redraw)
+        nextDraw = Long.MAX_VALUE
+        burstUntil = 0L
         marks.clear()
         cursor.reset()
         invalidate()
@@ -149,10 +172,10 @@ internal class ActionEffects(context: Context) : View(context) {
         }
         canvas.restore()
         val idleUntil = marks.last().start + CURSOR_MS - 280
-        if (animate && (now >= idleUntil || marks.any { now < it.start + it.lifetime })) postInvalidateOnAnimation()
+        if (animate && (now >= idleUntil || marks.any { now < it.start + it.lifetime })) scheduleFrame(now)
         else {
             val next = marks.minOf { if (now < it.start + it.lifetime) it.start + it.lifetime else it.start + CURSOR_MS }
-            postInvalidateDelayed((if (animate) idleUntil else next) - now)
+            scheduleFrame(now, if (animate) idleUntil else next)
         }
     }
 

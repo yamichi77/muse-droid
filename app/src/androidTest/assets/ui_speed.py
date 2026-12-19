@@ -42,7 +42,8 @@ async def measure(invoke, mode, loops):
             if state is not None and seen(state, expected):
                 return state
             state = await read()
-        raise AssertionError("effect missing: " + expected)
+        raise AssertionError(("effect missing", expected, result.get("then_click"),
+                              result.get("after", {}).get("status"), result.get("after", {}).get("reason")))
 
     screen = await read()
     # Warm up with the same input, button and read path used below.
@@ -116,6 +117,12 @@ async def checks(invoke):
     out = await call("ui.type",**target(s,"type"),text="動作確認",then_click=pick(s,"click","反映"))
     s = readback(out)
     assert out["then_click"]=="dispatched" and seen(s,"入力結果 動作確認")
+    out = await call("ui.type", **target(s, "type"), text="遅い入力", then_click=pick(s, "click", "反映"))
+    s = readback(out)
+    assert out["then_click"] == "dispatched" and seen(s, "入力結果 遅い入力"), out["then_click"]
+    out = await call("ui.type", **target(s, "type"), text="期限ゼロ", then_click=pick(s, "click", "反映"), wait_ms=0)
+    s = readback(out)
+    assert out["then_click"] == "not_run" and seen(s, "入力結果 遅い入力")
     out = await call("ui.scroll",**target(s,"scroll"),direction="forward")
     s = readback(out)
     assert not seen(s,"反映") and out["after"]["status"]=="changed"
@@ -152,6 +159,7 @@ def run(mode, loops):
         runtime = service._service
         sess = LinkSession(noise_host="invalid.invalid", vm_id="local", vm_auth_token="",
                            device=runtime.describe(), run_command=runtime.run_command)
+        service._bind_session(sess, runtime.executor)
         replies = []
         async def respond(message):
             replies.append(message)

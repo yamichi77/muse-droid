@@ -24,6 +24,10 @@ class Fixture : Activity() {
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
             override fun afterTextChanged(s: android.text.Editable?) {
                 applyButton.text = if (s.toString()=="変更テスト") "別のボタン" else "反映"
+                if (s.toString() == "遅い入力") {
+                    // Simulate a busy target after Android accepts SET_TEXT, before the first readback.
+                    android.os.Handler(mainLooper).postAtFrontOfQueue { Thread.sleep(350) }
+                }
             }
         })
         col.addView(Button(this).apply {

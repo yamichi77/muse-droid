@@ -12,27 +12,37 @@ import org.json.JSONObject
 
 /**
  * Android's "adb shell content call" only. No network listener, no arbitrary intents.
- * Authorization is checked a second time on the main looper before execution.
+ * DeviceBridge checks authorization again before execution, including on its reader thread.
  */
 class UsbCommands : ContentProvider() {
     override fun onCreate() = true
+
+    private fun DeviceBridge.PcGrant.valid() =
+        DeviceBridge.current?.pcGrant === this && alive.get() && until > DeviceBridge.now() && active()
+
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle {
         if (Binder.getCallingUid() != 2000 || method != "invoke") throw SecurityException("ADB shell only")
-        val bridge = DeviceBridge.current
-        val result = if (bridge == null || bridge.adbUntil <= DeviceBridge.now() || !active())
-            obj("ok" to false, "error" to "Enable PC access on the Android device").toString()
+        val grant = DeviceBridge.current?.pcGrant
+        val result = if (grant == null || !grant.valid())
+            obj("ok" to false, "error" to "Enable PC access on the Android device")
         else try {
             require(arg != null && arg.length in 1..32000)
             val request = JSONObject(String(Base64.decode(arg, Base64.URL_SAFE), Charsets.UTF_8))
-            val name = request.getString("name")
-            val params = request.getJSONObject("arguments")
-            Python.getInstance().getModule("androidtv.service")
-                .callAttr("invoke",name,params.toString(),true).toString()
+            if (request.has("pc_grant") && request.opt("pc_grant") != grant.id) {
+                obj("ok" to false, "error" to "PC access changed. Queued command rejected before execution.")
+            } else {
+                val name = request.getString("name")
+                val params = request.getJSONObject("arguments")
+                val answer = Python.getInstance().getModule("androidtv.service")
+                    .callAttr("invoke", name, params.toString(), true, grant.alive).toString()
+                if (grant.valid()) JSONObject(answer).put("pc_grant", grant.id)
+                else obj("ok" to false, "error" to "PC access ended. Result unconfirmed. Inspect state before retry.")
+            }
         } catch (_: Exception) {
-            obj("ok" to false,"error" to "Invalid command or inactive service").toString()
+            obj("ok" to false, "error" to "Invalid command or inactive service")
         }
         return Bundle().apply {
-            putString("result",Base64.encodeToString(result.toByteArray(),Base64.URL_SAFE or Base64.NO_WRAP))
+            putString("result", Base64.encodeToString(result.toString().toByteArray(), Base64.URL_SAFE or Base64.NO_WRAP))
         }
     }
     override fun query(uri: Uri, projection: Array<out String>?, selection: String?, selectionArgs: Array<out String>?, sortOrder: String?): Cursor? = null

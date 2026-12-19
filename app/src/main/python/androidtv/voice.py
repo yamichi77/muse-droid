@@ -12,6 +12,7 @@ Nothing here logs audio, transcripts, tokens or node ids: failures are logged an
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 import math
@@ -47,6 +48,10 @@ _busy = False
 _hangup = False
 _loop = None
 _task = None
+# asyncio.run waits for its default executor at shutdown. A cancelled call should
+# not hold the microphone (or prevent redial) while a blocking check times out.
+# Limit outstanding setup work and leave one slot for redial during a slow lookup.
+_setup = ThreadPoolExecutor(max_workers=2, thread_name_prefix="voice-setup")
 
 
 class AudioStopped(OSError):
@@ -167,15 +172,8 @@ def _run(make_audio, owns_audio: bool, realtime: bool, listener, options_json: s
         if _busy:
             return _failed(IN_PROGRESS)
         _busy, _hangup = True, False
-    audio = None
     try:
-        try:
-            # Pairing, proxy and state dir are the running service's: a call needs it connected and registered.
-            service.with_session(_nothing, CONNECTED_CHECK_S)
-        except Exception:
-            return _failed(NOT_CONNECTED)
-        audio = make_audio()
-        reason = asyncio.run(_call(audio, realtime, listener, options))
+        reason = asyncio.run(_call(make_audio, owns_audio, realtime, listener, options))
         log.info("voice call ended: %s", reason)
         return json.dumps({"ok": True, "reason": reason})
     except asyncio.CancelledError:
@@ -193,11 +191,6 @@ def _run(make_audio, owns_audio: bool, realtime: bool, listener, options_json: s
         # Exception text from network and device libraries may carry credentials or call content.
         return _failed(f"The call failed ({type(exc).__name__})")
     finally:
-        if owns_audio and audio is not None:
-            try:
-                audio.close()
-            except Exception as exc:
-                log.warning("could not close call audio (%s)", type(exc).__name__)
         with _lock:
             _busy = _hangup = False
 
@@ -220,19 +213,34 @@ def _failed(error: str) -> str:
     return json.dumps({"ok": False, "error": error})
 
 
-async def _call(audio, realtime: bool, listener, options: dict) -> str:
+async def _call(make_audio, owns_audio: bool, realtime: bool, listener, options: dict) -> str:
     global _loop, _task
+    loop = asyncio.get_running_loop()
     with _lock:
-        _loop, _task = asyncio.get_running_loop(), asyncio.current_task()
+        _loop, _task = loop, asyncio.current_task()
         requested = _hangup
+    audio = None
     try:
-        if requested:   # hung up while the service check ran
+        if requested:
             raise asyncio.CancelledError
+        try:
+            # Check the running session before opening a WAV or starting a VM lookup.
+            await asyncio.wait_for(loop.run_in_executor(
+                _setup, service.with_session, _nothing, CONNECTED_CHECK_S,
+            ), CONNECTED_CHECK_S)
+        except Exception:
+            raise _NotConnected from None
+        audio = make_audio()
         _emit(listener, {"type": "state", "state": "connecting"})
         return await _invoke(audio, realtime, listener, options)
     finally:
         with _lock:
             _loop = _task = None
+        if owns_audio and audio is not None:
+            try:
+                audio.close()
+            except Exception as exc:
+                log.warning("could not close call audio (%s)", type(exc).__name__)
 
 
 async def _invoke(audio, realtime: bool, listener, options: dict) -> str:
@@ -246,10 +254,17 @@ async def _invoke(audio, realtime: bool, listener, options: dict) -> str:
     node_id = identity.load_or_create().paired_node_id(pairing)
     if node_id is None:
         raise _NotConnected
+    owner = config.pairing_owner(pairing)
+
+    def lookup():
+        # The request may have waited for a worker. Never start it for a retired pairing.
+        if not config.pairing_is(owner):
+            raise _NotConnected
+        return fetch_vms_with_status(pairing["access_token"], api_root(pairing.get("api_url_v2", "")))
+
     try:
-        vms, status = await asyncio.wait_for(asyncio.to_thread(
-            fetch_vms_with_status, pairing["access_token"], api_root(pairing.get("api_url_v2", "")),
-        ), FETCH_TIMEOUT_S)
+        vms, status = await asyncio.wait_for(
+            asyncio.get_running_loop().run_in_executor(_setup, lookup), FETCH_TIMEOUT_S)
     except asyncio.TimeoutError:
         raise _NoVm from None
     if status != 200:
@@ -257,7 +272,6 @@ async def _invoke(audio, realtime: bool, listener, options: dict) -> str:
     vm = select_vm(vms, pairing.get("preferred_vm_id"))
     if vm is None or not vm_session_id(vm):
         raise _NoVm
-    owner = config.pairing_owner(pairing)
     session = LinkSession(
         noise_host=server_hosts.noise_host(pairing.get("noise_host")),
         vm_id=vm_session_id(vm), vm_auth_token=vm["vm_auth_token"], app_id=APP_ID,

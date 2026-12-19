@@ -4,6 +4,16 @@
 
 **Android 10 以上** · arm64-v8a / x86_64 · Kotlin + Python · [利用ガイド](docs/guide.md) · [Apache-2.0](LICENSE)
 
+## 1.0.0 での変更
+
+- 画面操作の応答待ち中も、MuseDroid の停止や許可の解除を操作できます。一括タップが途中で止まった場合は、受付数と確認できた回数を返します。
+- 接続や PC 操作の許可が切れると、端末に届いて実行を待っていた依頼を破棄します。PC 操作はホームからも解除できます。
+- 読み上げの停止と復帰、通話をすぐにかけ直したときのマイク解放と終了通知、アバターの保存と再読み込みを改善しました。
+- 写真や概略位置の自動送信では、依頼の期限と接続を再確認します。画面共有や自動送信の設定を保存できない場合はアプリから再保存できます。
+- 文字を大きくしてもタブ名を読めるようにし、横向きの画面で PC 操作の解除ボタンを見つけやすくしました。
+
+同じ鍵で署名した APK はそのまま上書きできます。更新後はアプリを開き、接続状態と共有設定を確認してください。
+
 ## Muse に頼めること
 
 | 頼み方の例 | Android での動作 |
@@ -21,7 +31,7 @@
 
 ## ビルドして試す
 
-このリポジトリはソースコード配布です。JDK 17、Android SDK Platform 35、Build Tools 35.0.0、Platform Tools、Python 3.13 を用意します。Windows の PowerShell では次の手順で標準版を作れます。
+このリポジトリはソースコード配布です。JDK 17、Android SDK Platform 35、Build Tools 36.0.0、Platform Tools、Python 3.13 を用意します。Windows の PowerShell では次の手順で標準版を作れます。
 
 ```powershell
 git clone https://github.com/yamichi77/muse-droid.git
@@ -29,6 +39,8 @@ cd muse-droid
 $env:MUSE_BUILD_PYTHON = py -3.13 -c "import sys; print(sys.executable)"
 .\scripts\build.ps1 -Checks
 ```
+
+`py` コマンドがない場合は、ビルド前に `$env:MUSE_BUILD_PYTHON = 'C:\Python313\python.exe'` のように手元の Python 3.13 の実行ファイルを指定してください。
 
 生成先は `out/MuseDroid.apk`、アプリ ID は `io.github.yamichi77.musedroid` です。ビルドした PC のローカル開発鍵で署名されるため、更新には同じ鍵が必要です。
 
@@ -44,7 +56,7 @@ USB デバッグを許可したテスト端末を接続し、一覧からイン�
 ## Muse と接続する
 
 1. Bluetooth LE の周辺機器モードに対応した Android と、Muse アプリを入れた別のスマートフォンを用意します。両方をインターネットに接続します。
-2. [SDK 利用条件](https://gadgets.muse.ai/sdk-terms)を確認し、[自分の SDK トークン](https://gadgets.muse.ai/settings/sdk-tokens)を発行します。MuseDroid の「ペアリングを始める」から入力し、「登録を開始」を押します。
+2. [SDK 利用条件](https://gadgets.muse.ai/sdk-terms)を確認し、[自分の SDK トークン](https://gadgets.muse.ai/settings/sdk-tokens)を発行します。MuseDroid の「ペアリングを始める」から入力して「この端末に保存」を押します。「保存済み」を確認して「登録を開始（10分間）」を押します。
 3. Muse 側でコミュニティデバイスを許可し、デバイスの追加画面から対象の Android を選びます。MuseDroid で「接続してホームへ」を押し、「接続済み」を確認します。
 4. 画面操作を使う場合は「端末操作」から Android のユーザー補助設定を開き、「MuseDroid・画面操作」を有効にします。内容の確認だけなら「読むだけ」に切り替えます。
 

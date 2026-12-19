@@ -12,13 +12,12 @@ import android.media.MediaRecorder
 import android.os.Build
 import android.os.Process
 import android.util.Log
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
+import java.util.concurrent.CountDownLatch
 import kotlin.math.sqrt
 
-/** Where captured audio comes from. [read] blocks until it has filled [into]; a negative result is a failure. */
+/** Where captured audio comes from. [read] may return a short read; a negative result is a failure. */
 interface CaptureSource {
-    /** Rate of the samples [read] delivers. 24000 is native; 48000 is decimated; others are interpolated. */
+    /** Rate returned by [read] after [start]. The capture loop decimates 48000 and interpolates other rates. */
     val sampleRate: Int
     fun start(): Boolean
     fun read(into: ShortArray): Int
@@ -27,19 +26,16 @@ interface CaptureSource {
 
 /**
  * The microphone. Prefers VOICE_COMMUNICATION and falls back to MIC; prefers [rate] and falls back
- * to 48 kHz (decimated here, so [read] always delivers [rate]). The AudioRecord is created in
+ * to 48 kHz. The AudioRecord is created in
  * [start], so building one on a device with no microphone is harmless.
  */
 class MicCapture(
     private val rate: Int = 24000,
     private val source: Int = MediaRecorder.AudioSource.VOICE_COMMUNICATION,
 ) : CaptureSource {
-    override val sampleRate: Int get() = rate
-
-    private var record: AudioRecord? = null
-    private var nativeRate = rate
-    private var decimator: Downsampler48to24? = null
-    private var native = ShortArray(0)
+    override var sampleRate: Int = rate
+        private set
+    @Volatile private var record: AudioRecord? = null
 
     @Suppress("MissingPermission")
     override fun start(): Boolean {
@@ -59,29 +55,17 @@ class MicCapture(
             if (ar.state != AudioRecord.STATE_INITIALIZED) { ar.release(); continue }
             try {
                 ar.startRecording()
-            } catch (e: IllegalStateException) { ar.release(); continue }
+            } catch (_: RuntimeException) { ar.release(); continue }
             if (ar.recordingState != AudioRecord.RECORDSTATE_RECORDING) { ar.release(); continue }
+            sampleRate = r
             record = ar
-            nativeRate = r
-            decimator = if (r == 48000 && rate == 24000) Downsampler48to24() else null
             Log.i(TAG, "microphone open: source=$src rate=$r")
             return true
         }
         return false
     }
 
-    override fun read(into: ShortArray): Int {
-        val ar = record ?: return -1
-        val d = decimator
-        if (d == null) return ar.read(into, 0, into.size)
-        val want = into.size * 2
-        if (native.size != want) native = ShortArray(want)
-        val n = ar.read(native, 0, want)
-        if (n <= 0) return n
-        val out = d.process(if (n == want) native else native.copyOf(n))
-        out.copyInto(into, 0, 0, minOf(out.size, into.size))
-        return minOf(out.size, into.size)
-    }
+    override fun read(into: ShortArray): Int = record?.read(into, 0, into.size) ?: -1
 
     override fun stop() {
         val ar = record ?: return
@@ -125,10 +109,13 @@ class CallAudio(
 
     private val lock = Object()
     private var state = State.NEW
-    private var closed = false
+    private val devicesReleased = CountDownLatch(1)
+    @Volatile private var closed = false
 
     // Capture side (guarded by lock).
     private val captured = ArrayDeque<ByteArray>()
+    private var captureStarted = false
+    private var captureEpoch = 0
     @Volatile private var lastLevel = 0f
 
     // Playback side (guarded by lock).
@@ -139,8 +126,7 @@ class CallAudio(
     private var epoch = 0
     private var track: AudioTrack? = null
 
-    @Volatile private var audioManager: AudioManager? = null
-    @Volatile private var focusRequest: AudioFocusRequest? = null
+    private var focusRequest: AudioFocusRequest? = null
     @Volatile private var captureThread: Thread? = null
     @Volatile private var playbackThread: Thread? = null
 
@@ -153,11 +139,9 @@ class CallAudio(
             if (state != State.NEW || closed) return false
             state = State.RUNNING
         }
-        val am = appAudio
-        audioManager = am
         // Best effort: Android 15 refuses focus to an app that is not in the foreground, and a call
         // that cannot get focus is still better than no call. Without it, focus_lost never fires.
-        if (!requestFocus(am)) Log.i(TAG, "audio focus not granted; continuing without it")
+        if (!requestFocus()) Log.i(TAG, "audio focus not granted; continuing without it")
         // close() or a focus loss can run on another thread at any point in here. After every
         // acquisition, check that the call is still wanted and undo the acquisition if not.
         if (!running()) return abort(null)
@@ -165,24 +149,36 @@ class CallAudio(
             Log.w(TAG, "AudioTrack failed: ${e.javaClass.simpleName}")
             return abort("playback_failed")
         }
-        val keep = synchronized(lock) {
-            if (state == State.RUNNING) {
-                track = t
-                headBase = t.playbackHeadPosition
+        val keep = try {
+            synchronized(lock) {
+                if (state != State.RUNNING) false else {
+                    headBase = t.playbackHeadPosition
+                    t.play()
+                    track = t
+                    true
+                }
             }
-            state == State.RUNNING
-        }
+        } catch (_: IllegalStateException) { false }
         if (!keep) {
             try { t.release() } catch (_: Exception) {}
-            return abort(null)
+            return abort("playback_failed")
         }
-        try { t.play() } catch (e: IllegalStateException) { return abort("playback_failed") }
-        val captureOk = try { capture.start() } catch (e: Exception) { false }
-        if (!captureOk) return abort("capture_failed")
         if (!running()) return abort(null)
-        captureThread = Thread({ captureLoop() }, "call-capture").also { it.start() }
-        playbackThread = Thread({ playbackLoop() }, "call-playback").also { it.start() }
-        return true
+        val captureOk = try { capture.start() } catch (e: Exception) { false }
+        synchronized(lock) {
+            if (captureOk && state == State.RUNNING) {
+                captureStarted = true
+                captureThread = Thread({ captureLoop() }, "call-capture")
+                playbackThread = Thread({ playbackLoop() }, "call-playback")
+                captureThread!!.start()
+                playbackThread!!.start()
+                return true
+            }
+        }
+        // A close during acquisition cannot release a recorder which has not opened yet.
+        // The starter owns it until the hand-off to stop() above.
+        try { capture.stop() } catch (_: Exception) {}
+        return abort(if (captureOk) null else "capture_failed")
     }
 
     private fun running(): Boolean = synchronized(lock) { state == State.RUNNING && !closed }
@@ -190,9 +186,7 @@ class CallAudio(
     /** start() did not complete: stop with [reason] (if still running) and release whatever it took. */
     private fun abort(reason: String?): Boolean {
         if (reason != null) stop(reason)
-        try { capture.stop() } catch (_: Exception) {}
         abandonFocus()
-        if (playbackThread == null) releaseTrack()
         return false
     }
 
@@ -205,11 +199,13 @@ class CallAudio(
      */
     fun queuedCaptureBytes(): Int = synchronized(lock) { if (closed) 0 else captured.size * FRAME_BYTES }
 
-    /** Drop everything captured so far, and reset [captureDropped]. */
+    /** Drop queued, partial and in-flight pre-admission audio, and reset [captureDropped]. */
     fun clearCapture() {
         synchronized(lock) {
+            captureEpoch++
             captured.clear()
             captureDropped = 0
+            lastLevel = 0f
         }
     }
 
@@ -235,23 +231,25 @@ class CallAudio(
 
     /** Discard what has not been heard yet; returns how many bytes that was. */
     fun flush(): Int {
-        val t: AudioTrack?
         val discarded: Int
+        var failed = false
         synchronized(lock) {
-            if (closed) return 0
+            if (state != State.RUNNING) return 0
             discarded = pendingLocked()
             queue.clear()
             queuedBytes = 0
             trackWritten = 0
             epoch++
-            t = track
+            // Keep the queue reset and the speaker reset atomic with respect to write().
+            val t = track
+            if (t != null) try {
+                t.pause()
+                t.flush()
+                headBase = t.playbackHeadPosition
+                t.play()
+            } catch (_: IllegalStateException) { failed = true }
         }
-        if (t != null && state == State.RUNNING) {
-            try {
-                t.pause(); t.flush(); t.play()
-                synchronized(lock) { headBase = t.playbackHeadPosition }
-            } catch (_: IllegalStateException) {}
-        }
+        if (failed) stop("playback_failed")
         return discarded
     }
 
@@ -266,6 +264,9 @@ class CallAudio(
     /** Stops everything and releases the microphone and speaker. Safe to call more than once. */
     fun close() {
         stop("closed")
+        // The engine can finish while a hang-up worker is still releasing the recorder.
+        // Joining the capture thread alone cannot establish that the device is free.
+        devicesReleased.await()
         val me = Thread.currentThread()
         for (t in listOf(captureThread, playbackThread)) {
             if (t != null && t !== me) t.join(1500)
@@ -277,11 +278,11 @@ class CallAudio(
             queuedBytes = 0
         }
         lastLevel = 0f
-        releaseTrack()
     }
 
     private fun stop(reason: String) {
         val t: AudioTrack?
+        val stopCapture: Boolean
         synchronized(lock) {
             if (state == State.STOPPED) {
                 if (reason == "closed") closed = true
@@ -290,17 +291,33 @@ class CallAudio(
             state = State.STOPPED
             if (stopReason == null) stopReason = reason
             if (reason == "closed") closed = true
+            captured.clear()
+            lastLevel = 0f
             queue.clear()
             queuedBytes = 0
+            trackWritten = 0
             epoch++
+            // Once detached, no writer or concurrent close can use or release this track.
             t = track
+            track = null
+            stopCapture = captureStarted
             lock.notifyAll()
         }
-        Log.i(TAG, "stopped: ${stopReason}")
-        try { capture.stop() } catch (_: Exception) {}
-        if (t != null) try { t.pause(); t.flush() } catch (_: IllegalStateException) {}
-        abandonFocus()
-        if (playbackThread == null) releaseTrack()
+        val release = Runnable {
+            try {
+                Log.i(TAG, "stopped: ${stopReason}")
+                if (stopCapture) try { capture.stop() } catch (_: Exception) {}
+                if (t != null) {
+                    try { t.pause(); t.flush() } catch (_: IllegalStateException) {}
+                    try { t.release() } catch (_: Exception) {}
+                }
+                abandonFocus()
+            } finally {
+                devicesReleased.countDown()
+            }
+        }
+        // Android delivers focus changes on the main looper. Device teardown can block.
+        if (reason == "focus_lost") Thread(release, "call-focus-release").start() else release.run()
     }
 
     private fun pendingLocked(): Int {
@@ -310,11 +327,6 @@ class CallAudio(
         } catch (_: IllegalStateException) { 0L }
         val onTrack = (trackWritten - played).coerceAtLeast(0)
         return queuedBytes + onTrack.toInt()
-    }
-
-    private fun releaseTrack() {
-        val t = synchronized(lock) { track.also { track = null } } ?: return
-        try { t.release() } catch (_: Exception) {}
     }
 
     private fun buildTrack(): AudioTrack {
@@ -333,76 +345,104 @@ class CallAudio(
         return t
     }
 
-    @Suppress("DEPRECATION")
-    private fun requestFocus(am: AudioManager): Boolean {
-        val result = run {
-            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
-                .setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build(),
-                )
-                .setOnAudioFocusChangeListener(focusListener)
-                .build()
-            focusRequest = req
-            am.requestAudioFocus(req)
-        }
-        return result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+    private fun requestFocus(): Boolean {
+        val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build(),
+            )
+            .setOnAudioFocusChangeListener(focusListener)
+            .build()
+        if (appAudio.requestAudioFocus(req) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) return false
+        // Publish only after the system grants focus. A concurrent stop during the
+        // request is caught by the running() check in start().
+        synchronized(lock) { focusRequest = req }
+        return true
     }
 
-    @Suppress("DEPRECATION")
     private fun abandonFocus() {
-        val am = audioManager ?: return
-        focusRequest?.let { am.abandonAudioFocusRequest(it) }
+        val req = synchronized(lock) { focusRequest.also { focusRequest = null } } ?: return
+        try { appAudio.abandonAudioFocusRequest(req) } catch (_: RuntimeException) {}
     }
 
     private fun captureLoop() {
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
         val rate = capture.sampleRate
         val buf = ShortArray(FRAME_SAMPLES * rate / 24000)
-        val decimator = if (rate == 48000) Downsampler48to24() else null
+        var decimator = if (rate == 48000) Downsampler48to24() else null
+        val downsampled = if (decimator != null) ShortArray(FRAME_SAMPLES) else null
         val frame = ShortArray(FRAME_SAMPLES)
         var filled = 0
-        while (isActive()) {
+        var readEpoch = 0
+        while (true) {
+            val current = synchronized(lock) {
+                if (state != State.RUNNING) return
+                captureEpoch
+            }
+            if (current != readEpoch) {
+                // Also discard FIR history and a partial frame spanning the old capture.
+                if (rate == 48000) decimator = Downsampler48to24()
+                filled = 0
+                readEpoch = current
+            }
             val n = try { capture.read(buf) } catch (e: Exception) { -1 }
-            if (n < 0) {
+            if (n < 0 || n > buf.size) {
                 if (isActive()) stop("capture_failed")
                 break
             }
             if (n == 0) { Thread.sleep(2); continue }
-            val chunk = buf.copyOf(n)
-            val samples = when {
-                rate == 24000 -> chunk
-                decimator != null -> decimator.process(chunk)
-                else -> Resample.linear(chunk, rate, 24000)
+            val samples: ShortArray
+            val count: Int
+            when {
+                rate == 24000 -> { samples = buf; count = n }
+                decimator != null -> {
+                    samples = checkNotNull(downsampled)
+                    count = decimator.processInto(buf, n, samples)
+                }
+                else -> {
+                    samples = Resample.linear(if (n == buf.size) buf else buf.copyOf(n), rate, 24000)
+                    count = samples.size
+                }
+            }
+            if (filled == 0 && count == FRAME_SAMPLES) {
+                deliver(samples, readEpoch)
+                continue
             }
             var at = 0
-            while (at < samples.size) {
-                val take = minOf(samples.size - at, FRAME_SAMPLES - filled)
+            while (at < count) {
+                val take = minOf(count - at, FRAME_SAMPLES - filled)
                 samples.copyInto(frame, filled, at, at + take)
                 filled += take
                 at += take
                 if (filled == FRAME_SAMPLES) {
-                    deliver(frame)
+                    deliver(frame, readEpoch)
                     filled = 0
                 }
             }
         }
     }
 
-    private fun deliver(frame: ShortArray) {
+    private fun deliver(frame: ShortArray, readEpoch: Int) {
         var sum = 0.0
-        val bytes = ByteBuffer.allocate(FRAME_BYTES).order(ByteOrder.LITTLE_ENDIAN)
-        for (s in frame) { sum += s.toDouble() * s; bytes.putShort(s) }
-        lastLevel = (sqrt(sum / frame.size) / 32768.0).toFloat().coerceIn(0f, 1f)
+        // Only the queued PCM payload needs its own lifetime. The capture arrays are reused.
+        val bytes = ByteArray(FRAME_BYTES)
+        var offset = 0
+        for (s in frame) {
+            sum += s.toDouble() * s
+            bytes[offset++] = s.toByte()
+            bytes[offset++] = (s.toInt() shr 8).toByte()
+        }
+        val level = (sqrt(sum / frame.size) / 32768.0).toFloat().coerceIn(0f, 1f)
         synchronized(lock) {
-            if (closed || state != State.RUNNING) return
+            if (state != State.RUNNING || readEpoch != captureEpoch) return
+            lastLevel = level
             if (captured.size >= MAX_CAPTURE_FRAMES) {
                 captured.removeFirst()
                 captureDropped++
             }
-            captured.addLast(bytes.array())
+            captured.addLast(bytes)
         }
     }
 
@@ -410,11 +450,11 @@ class CallAudio(
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
         try {
             while (true) {
-                var frame: ByteArray
-                var myEpoch: Int
+                val frame: ByteArray
+                val myEpoch: Int
                 val t: AudioTrack
                 synchronized(lock) {
-                    while (queue.isEmpty() && state == State.RUNNING) lock.wait(100)
+                    while (queue.isEmpty() && state == State.RUNNING) lock.wait()
                     if (state != State.RUNNING) return
                     frame = queue.removeFirst()
                     myEpoch = epoch
@@ -422,25 +462,31 @@ class CallAudio(
                 }
                 var off = 0
                 while (off < frame.size) {
-                    val len = minOf(SLICE_BYTES, frame.size - off)
-                    val n = try { t.write(frame, off, len) } catch (_: IllegalStateException) { -1 }
+                    // Check before writing, not just afterwards. A flush that has returned must
+                    // never be followed by a piece of the interrupted response. Never block on
+                    // speaker capacity while holding the queue lock.
+                    val n = synchronized(lock) {
+                        if (myEpoch != epoch || state != State.RUNNING) return@synchronized null
+                        val count = try {
+                            t.write(frame, off, frame.size - off, AudioTrack.WRITE_NON_BLOCKING)
+                        } catch (_: IllegalStateException) { -1 }
+                        if (count > 0) {
+                            queuedBytes -= count
+                            trackWritten += count
+                            playbackBytes += count
+                        }
+                        count
+                    } ?: break
                     if (n < 0) {
                         if (isActive()) { Log.w(TAG, "AudioTrack write failed: $n"); stop("playback_failed") }
                         return
                     }
                     off += n
-                    synchronized(lock) {
-                        if (myEpoch != epoch) return@synchronized
-                        queuedBytes -= n
-                        trackWritten += n
-                        playbackBytes += n
-                    }
-                    val stale = synchronized(lock) { myEpoch != epoch }
-                    if (stale || !isActive()) break
+                    if (n == 0) Thread.sleep(10) // A full speaker buffer must not spin at urgent priority.
                 }
             }
         } finally {
-            releaseTrack()
+            if (isActive()) stop("playback_failed")
         }
     }
 
@@ -451,6 +497,5 @@ class CallAudio(
         const val MAX_CAPTURE_FRAMES = 8
         const val MAX_QUEUE = 8 * FRAME_BYTES
         const val TRACK_BUFFER = 4 * FRAME_BYTES
-        const val SLICE_BYTES = 480
     }
 }

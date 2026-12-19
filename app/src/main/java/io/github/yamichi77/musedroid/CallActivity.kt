@@ -49,7 +49,7 @@ class CallActivity : Activity() {
     private fun micMaybeChanged() { mic = Hardware.micAvailable(this); refresh() }
     private val ticker = object : Runnable {
         override fun run() {
-            if (!started) return
+            if (!started || !inCall()) return
             level.progress = (CallSession.level() * 100).toInt().coerceIn(0, 100)
             handler.postDelayed(this, 100)
         }
@@ -119,7 +119,6 @@ class CallActivity : Activity() {
         (getSystemService(Context.AUDIO_SERVICE) as? AudioManager)?.registerAudioDeviceCallback(deviceCallback, handler)
         mic = Hardware.micAvailable(this)
         refresh()
-        handler.post(ticker)
     }
 
     override fun onStop() {
@@ -129,6 +128,7 @@ class CallActivity : Activity() {
             CallSession.hangUp("left_screen")
         }
         started = false
+        asking = false
         handler.removeCallbacks(ticker)
         CallSession.unobserve(observer)
         (getSystemService(Context.AUDIO_SERVICE) as? AudioManager)?.unregisterAudioDeviceCallback(deviceCallback)
@@ -145,7 +145,7 @@ class CallActivity : Activity() {
     private fun refresh() {
         val state = CallSession.state
         val active = state == "connecting" || state == "listening" || state == "thinking" || state == "speaking"
-        status.text = getString(when (state) {
+        val statusText = getString(when (state) {
             "connecting" -> R.string.call_state_connecting
             "listening" -> R.string.call_state_listening
             "thinking" -> R.string.call_state_thinking
@@ -153,6 +153,7 @@ class CallActivity : Activity() {
             "ended" -> R.string.call_state_ended
             else -> R.string.call_state_idle
         })
+        if (status.text != statusText) status.text = statusText
         val end = if (state == "ended") CallSession.endMessage else null
         val text = when {
             permissionNote && !active -> getString(R.string.call_needs_permission)
@@ -161,19 +162,27 @@ class CallActivity : Activity() {
             end != null && end != getString(R.string.call_state_ended) && end != getString(R.string.chat_call_needs_mic) -> end
             else -> ""
         }
-        message.text = text
+        if (message.text != text) message.text = text
         message.visibility = if (text.isEmpty()) View.GONE else View.VISIBLE
         val shown = CallSession.transcript
         val label = shown.ifEmpty { getString(R.string.call_transcript_empty) }
         if (transcriptView.text.toString() != label) {
             transcriptView.text = label
+            transcriptView.setTextColor(getColor(if (shown.isEmpty()) R.color.ink_dim else R.color.ink))
             // scrollTo, not fullScroll: fullScroll also moves keyboard focus into the transcript.
             transcriptScroll.post { transcriptScroll.scrollTo(0, transcriptView.height) }
         }
-        transcriptView.setTextColor(getColor(if (shown.isEmpty()) R.color.ink_dim else R.color.ink))
+        if (started && active) {
+            if (!handler.hasCallbacks(ticker)) handler.post(ticker)
+        } else {
+            handler.removeCallbacks(ticker)
+            level.progress = 0
+        }
         // A live call keeps the screen on: a TV, or a phone whose notification can't be seen, hangs up when it goes.
-        if (active) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        val keep = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+        if ((window.attributes.flags and keep != 0) != active) {
+            if (active) window.addFlags(keep) else window.clearFlags(keep)
+        }
         // Without a microphone the line takes Call's place. Call also waits for the last call's engine to wind down.
         val wasDialable = dial.isEnabled && dial.visibility == View.VISIBLE
         dial.visibility = if (mic) View.VISIBLE else View.GONE
@@ -211,6 +220,7 @@ class CallActivity : Activity() {
     }
 
     private fun dialNow() {
+        if (!started || isFinishing || isDestroyed) return
         if (!Hardware.micAvailable(this)) { micMaybeChanged(); return }   // no microphone to ask permission for
         if (CallSession.permissionCheck(applicationContext)) {
             permissionNote = false
@@ -225,9 +235,11 @@ class CallActivity : Activity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode != REQUEST_MIC) return
+        if (requestCode != REQUEST_MIC || !asking) return
         asking = false
-        if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+        if (!started || isFinishing || isDestroyed) return
+        if (permissions.singleOrNull() == Manifest.permission.RECORD_AUDIO &&
+            grantResults.singleOrNull() == PackageManager.PERMISSION_GRANTED) {
             permissionNote = false
             // Refused when the microphone went away while the dialog was up: the screen shows the line instead of Call.
             if (!CallSession.start(applicationContext)) mic = Hardware.micAvailable(this)

@@ -9,6 +9,13 @@ $folder = Join-Path $base 'drawable'
 New-Item -ItemType Directory -Path $folder -Force | Out-Null
 $png = Join-Path $folder 'access_avatar.png'
 $remote = '/sdcard/Android/data/io.github.yamichi77.musedroid/files/MuseDroid-icon.png'
+# The app may be asleep or stopped. Compare both timestamps on the selected device.
+$times = @(& $adb -s $Serial shell "stat -c %Y '$remote' && date +%s")
+if ($LASTEXITCODE -or $times.Count -ne 2 -or $times[0] -notmatch '^\d+$' -or $times[1] -notmatch '^\d+$') {
+    throw 'Cannot verify the export time. Export the avatar again in Sharing settings.'
+}
+$age = [long]$times[1] - [long]$times[0]
+if ($age -lt 0 -or $age -ge 120) { throw 'Export the avatar again and retry within two minutes.' }
 & $adb -s $Serial pull $remote $png
 if ($LASTEXITCODE) { throw 'Export the avatar in Sharing settings, then retry within two minutes.' }
 $bytes = [IO.File]::ReadAllBytes($png)

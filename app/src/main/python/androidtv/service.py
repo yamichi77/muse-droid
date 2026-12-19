@@ -6,6 +6,7 @@ import asyncio
 import concurrent.futures
 import json
 import threading
+import time
 
 
 _guard = threading.Lock()
@@ -29,24 +30,22 @@ def stop():
             _loop.call_soon_threadsafe(_service.stop)
 
 
-def invoke(command: str, params_json: str, pc=False) -> str:
+def invoke(command: str, params_json: str, pc=False, link=None) -> str:
     with _guard:
-        runtime = _runtime
+        runtime = None if _stop_requested else _runtime
     if runtime is None:
         return json.dumps({"ok": False, "error": "Start the gadget service first"})
-    return json.dumps(runtime.run(command, json.loads(params_json), pc=pc), allow_nan=False)
-
-
-def _running():
-    with _guard:
-        return _loop, _service
+    return json.dumps(runtime.run(command, json.loads(params_json), pc=pc, link=link),
+                      ensure_ascii=False, allow_nan=False)
 
 
 def _live(service):
     """The registered session whose pairing is still the saved one (upstream's Service._routable)."""
+    if _stop_requested or service._stop.is_set():
+        return None
     from musegadget import config
     session = service._current
-    if session is None or session.registered_at is None or not config.pairing_is(service._owner):
+    if session is None or session._closed or session.registered_at is None or not config.pairing_is(service._owner):
         return None
     return session
 
@@ -58,36 +57,110 @@ def with_session(fn, timeout: float):
 
 def with_service(fn, timeout: float):
     """Like ``with_session``, but runs ``await fn(service, session)``."""
-    loop, service = _running()
-    if loop is None or service is None:
-        raise ConnectionError("Not connected to Muse")
+    deadline = time.monotonic() + timeout
 
-    async def call():
+    async def call(service, expected):
         session = _live(service)
-        if session is None:
-            raise ConnectionError("Not connected to Muse")
+        # A stop can overtake a queued call or arrive while the pairing is being checked.
+        with _guard:
+            if (session is None or session is not expected or session is not service._current
+                    or _stop_requested or service is not _service or service._stop.is_set()):
+                raise ConnectionError("Not connected to Muse")
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Request expired before it could start")
         return await fn(service, session)
 
+    # Enqueue under the same lock as teardown, but never wait for the loop while holding it.
+    with _guard:
+        if _stop_requested or _loop is None or _service is None:
+            raise ConnectionError("Not connected to Muse")
+        job = call(_service, _service._current)
+        try:
+            future = asyncio.run_coroutine_threadsafe(job, _loop)
+        except RuntimeError:
+            job.close()
+            raise ConnectionError("Not connected to Muse") from None
     try:
-        future = asyncio.run_coroutine_threadsafe(call(), loop)
-    except RuntimeError:   # the loop closed as the service stopped
-        raise ConnectionError("Not connected to Muse") from None
-    try:
-        return future.result(timeout)
+        return future.result(max(0.0, deadline - time.monotonic()))
     except concurrent.futures.TimeoutError:
         future.cancel()
         raise TimeoutError("The Muse did not answer in time") from None
 
 
 
+def _bind_session(session, runtime):
+    """Pin each remote command, including every step of a batch, to one live connection."""
+    from java.util.concurrent.atomic import AtomicBoolean
+    from androidtv.commands import COMMAND_LIMIT_MS
+    alive = AtomicBoolean(True)
+
+    def closed():
+        # Immediate, even when Android's main thread is still dispatching a previous tap.
+        alive.set(False)
+        if session.registered_at is not None:
+            runtime.native.linkClosed()
+
+    session.command_limit_ms = COMMAND_LIMIT_MS
+    session.on_closed = closed
+    session._run_command = lambda name, params, ms: runtime.run(name, params, ms, link=alive)
+
+
+class _AndroidLifecycle:
+    """Stop connecting promptly, without interrupting an SDK token rotation or an established link's cleanup."""
+    _connection = None
+
+    async def _maybe_refresh(self, pairing, force=False):
+        if _stop_requested or self._stop.is_set():
+            return None
+        # A running refresh must save any replacement token before the next start.
+        updated = await super()._maybe_refresh(pairing, force)
+        return None if _stop_requested or self._stop.is_set() else updated
+
+    def stop(self):
+        super().stop()
+        if self._connection is not None:
+            session, task = self._connection
+            if session.registered_at is None and not session._closed:
+                self._connection = None  # Repeated stops must not cancel the cleanup too.
+                task.cancel()
+
+    async def serve(self, session, vm, stop):
+        from musegadget.link_client import Outcome
+
+        # The SDK's session waits on stop only after opening the control stream.
+        # Keep cancellation scoped to this child and await its finally block.
+        task = asyncio.create_task(self._connect(session, vm, stop))
+        self._connection = session, task
+        try:
+            return await task
+        except asyncio.CancelledError:
+            if not self._stop.is_set():
+                raise
+            return Outcome.STOPPED
+        finally:
+            self._connection = None
+
+    async def _connect(self, session, vm, stop):
+        from musegadget.link_client import Outcome
+        if _stop_requested or self._stop.is_set() or stop.is_set():
+            return Outcome.STOPPED
+        _bind_session(session, self.executor)
+        return await super().serve(session, vm, stop)
+
+
 def main(files_dir, cache_dir, display_name, native, proxy="", no_proxy=""):
+    if _stop_requested:
+        return
     from androidtv.env import configure
     configure(files_dir, cache_dir, proxy, no_proxy)
     from musegadget import config, identity
     from musegadget.service import Service
     from androidtv.commands import Runtime, GUIDE, MODEL_ID, MODEL_NAME
+    class AndroidService(_AndroidLifecycle, Service):
+        pass
+
     runtime = Runtime(native)
-    service = Service(identity=identity.load_or_create(), executor=runtime,
+    service = AndroidService(identity=identity.load_or_create(), executor=runtime,
                       sdk_token=config.sdk_token(), display_name=display_name,
                       model_id=MODEL_ID, model_name=MODEL_NAME, guide=GUIDE)
     asyncio.run(_serve(service, runtime))
@@ -95,21 +168,22 @@ def main(files_dir, cache_dir, display_name, native, proxy="", no_proxy=""):
 
 async def _serve(service, runtime):
     global _loop, _service, _runtime
+    from androidtv.avatar import watch
     with _guard:
-        _loop, _service, _runtime = asyncio.get_running_loop(), service, runtime
         if _stop_requested:
             service.stop()
-    from androidtv.avatar import watch
+            return
+        _loop, _service, _runtime = asyncio.get_running_loop(), service, runtime
     avatar = asyncio.create_task(watch(service, runtime.native, _live))
     monitor = asyncio.create_task(_observe(service, runtime))
     try:
         await service.run()
     finally:
+        with _guard:
+            _runtime, _service, _loop = None, None, None
         monitor.cancel()
         avatar.cancel()
         await asyncio.gather(monitor, avatar, return_exceptions=True)
-        with _guard:
-            _runtime, _service, _loop = None, None, None
 
 
 async def _observe(service, runtime):
@@ -117,28 +191,33 @@ async def _observe(service, runtime):
     previous = None
     while not service._stop.is_set():
         try:
-            if _live(service):
+            session = _live(service)
+            if session is not None:
                 state = "connected"
             elif not config.load_json(config.PAIRING_FILE):
                 state = "unpaired"
             else:
                 state = "reconnecting"
-            if state != previous:
+            if (state, session) != previous:
                 runtime.native.updateState(state)
-                previous = state
+                previous = (state, session)
         except Exception:
             runtime.native.updateState("error")
             previous = None
         await asyncio.sleep(0.6)
 
 
-def post(text, jpeg=None):
+def post(text, jpeg, allowed):
     """Used for reviewed messages, opt-in device events and opt-in Muse sharing."""
     from musegadget.link_client import acknowledgement
 
     async def send(session):
-        if jpeg is not None:
-            result = await session.send_image(bytes(jpeg), "image/jpeg", message=text)
+        image = bytes(jpeg) if jpeg is not None else None
+        # Pairing lookup and loop scheduling may have outlived the Android confirmation.
+        if not allowed.getAsBoolean():
+            return False
+        if image is not None:
+            result = await session.send_image(image, "image/jpeg", message=text)
         else:
             result = await session.send_chat(text)
         acknowledgement(result)

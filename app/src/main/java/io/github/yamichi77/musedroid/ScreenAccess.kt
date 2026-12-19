@@ -7,6 +7,8 @@ import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.os.Bundle
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.text.InputType
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
@@ -32,11 +34,13 @@ class AppNotices : NotificationListenerService() {
 }
 
 class ScreenAccess : AccessibilityService() {
-    companion object { var connected: ScreenAccess? = null; private set }
-    private data class Capture(val state: UiScreen, val nodes: List<Node>)
+    companion object { @Volatile var connected: ScreenAccess? = null; private set }
+    internal class Capture(val state: UiScreen, val nodes: List<Node>)
+    internal class Sample(val generation: Long, val tree: Result<Capture>)
     private val timing = ReadTiming()
+    private val main = Handler(Looper.getMainLooper())
     private var frame: ScreenFrame? = null
-    private var generation = 0L
+    @Volatile private var generation = 0L
     private var effects: ActionEffects? = null
     private val dismiss = Runnable { hideEffects() }
 
@@ -107,14 +111,16 @@ class ScreenAccess : AccessibilityService() {
 
     private fun describe(n: Node): UiItem {
         val bounds = Rect().also { n.getBoundsInScreen(it) }
-        val text = n.text?.toString().orEmpty()
-        val label = n.contentDescription?.toString().orEmpty()
+        val originalText = n.text?.toString().orEmpty()
+        val originalLabel = n.contentDescription?.toString().orEmpty()
+        val text = originalText.preview(if (n.isEditable) 501 else 160)
+        val label = originalLabel.preview(120)
         val clickable = n.isEnabled && n.isClickable
         // Never resolve a stable button from a truncated label, a text field or a toggle.
         val plain = clickable && !n.isEditable && !n.isScrollable && !n.isCheckable &&
             (text.isNotBlank() || label.isNotBlank() || !n.viewIdResourceName.isNullOrBlank()) &&
-            text.length <= 160 && label.length <= 120
-        return UiItem(text.take(if (n.isEditable) 501 else 160), label.take(120),
+            text.length == originalText.length && label.length == originalLabel.length
+        return UiItem(text, label,
             n.className.toString().substringAfterLast('.'), n.viewIdResourceName, bounds,
             if (n.isCheckable) n.isChecked else null, clickable,
             n.isEnabled && n.isEditable && n.actionList.any { it.id == Node.ACTION_SET_TEXT },
@@ -127,9 +133,9 @@ class ScreenAccess : AccessibilityService() {
             clearCache()
             getRootInActiveWindow(Node.FLAG_PREFETCH_DESCENDANTS_HYBRID or Node.FLAG_PREFETCH_UNINTERRUPTIBLE)
         } else rootInActiveWindow
-        root ?: reject("no active window")
+        root ?: throw NoWindow()
         val pkg = root.packageName?.toString() ?: reject("no foreground package")
-        if (expected != null && pkg != expected) reject("foreground app changed")
+        if (expected != null && pkg != expected) throw ForegroundChanged()
         if (pkg == packageName || pkg == "com.android.systemui" ||
             pkg.endsWith(".permissioncontroller") || pkg.endsWith(".packageinstaller")) reject("protected system or control window")
         val nodes = ArrayList<Node>()
@@ -137,6 +143,7 @@ class ScreenAccess : AccessibilityService() {
         var sensitive = false
         var visited = 0
         fun walk(n: Node, depth: Int) {
+            if (Thread.currentThread().isInterrupted) reject("capture cancelled")
             if (++visited > 350 || depth > 32 || nodes.size >= 120) reject("screen too complex")
             if (Build.VERSION.SDK_INT < 33 && !n.refresh()) reject("window changed")
             if (!n.isVisibleToUser || n.packageName?.toString() != pkg) return
@@ -156,14 +163,6 @@ class ScreenAccess : AccessibilityService() {
         return Capture(UiScreen(pkg, root.windowId, items, sensitive), nodes)
     }
 
-    private fun publish(screen: UiScreen, full: Boolean, base: ScreenFrame?): JSONObject {
-        val next = ScreenFrame(screen, full)
-        val data = next.render(base)
-        if (data.toString().toByteArray().size > 60000) reject("screen too large")
-        frame = next
-        return data
-    }
-
     private fun scrollEffect(node: Node, forward: Boolean): Effect {
         val horizontal = node.className?.toString()?.endsWith("HorizontalScrollView") == true ||
             node.actionList.any { it == Node.AccessibilityAction.ACTION_SCROLL_LEFT ||
@@ -178,6 +177,8 @@ class ScreenAccess : AccessibilityService() {
         if (!node.refresh() || !node.isEnabled || node.windowId != tree.state.window ||
             !node.isVisibleToUser || node.packageName?.toString() != tree.state.pkg ||
             protectedInput(node) || describe(node) != tree.state.items[id]) reject("control changed or disabled")
+        val version = generation
+        val owner = DeviceBridge.current
         guard()
         val item = tree.state.items[id]
         val forward = name == "ui.scroll" && params.getString("direction") == "forward"
@@ -195,19 +196,42 @@ class ScreenAccess : AccessibilityService() {
                 if (forward) Node.ACTION_SCROLL_FORWARD else Node.ACTION_SCROLL_BACKWARD)
             else -> false
         }
-        if (!sent) reject("action refused, refresh the screen")
-        showEffect(effect, item.bounds, step)
+        if (!sent) reject("action not confirmed, inspect the screen before retry")
+        if (owner?.showEffects == true) main.post {
+            if (connected === this && DeviceBridge.current === owner && generation == version)
+                showEffect(effect, item.bounds, step)
+        }
     }
 
-    /** A single request. All interaction with Android services runs on the main looper. */
-    inner class Operation(private val name: String, private val p: JSONObject, private val guard: () -> Unit) {
+    private class NoWindow : DeviceBridge.Denied("no active window")
+    private class ForegroundChanged : DeviceBridge.Denied("foreground app changed")
+
+    // The timeout handler must see counts and acknowledgement from the same tap.
+    private data class BatchProgress(val dispatched: Int = 0, val observed: Int = 0, val sending: Boolean = false)
+
+    /** The reader owns all live nodes. Only take and publish the shared frame on main. */
+    internal inner class Operation(
+        private val name: String, private val p: JSONObject,
+        private val commit: (() -> JSONObject) -> JSONObject = { it() },
+        private val guard: () -> Unit,
+    ) {
         private val detail = p.optString("after", if (p.has("since")) "delta" else "compact")
         private val opening = name == "apps.open"
         private val batch = name == "ui.batch"
         private val byButton = name == "ui.click" && p.has("package")
         private val follow = p.optInt("then_click", -1)
         private val epoch = generation
+        private var sampleVersion = epoch
         private val waitMs = p.optLong("wait_ms", -1)
+        private val previous = frame.also { frame = null }
+        private val lookupUntil = DeviceBridge.now() + 96
+        private val expected = when {
+            name == "ui.read" -> null
+            opening || byButton || batch -> p.getString("package")
+            previous == null || previous.id != p.getString("frame") || previous.until <= DeviceBridge.now() ->
+                reject("stale frame, read again")
+            else -> previous.snapshot.pkg
+        }
         private var base: ScreenFrame? = null
         private var source: UiScreen? = null
         private var sequence: ButtonSequence? = null
@@ -217,26 +241,28 @@ class ScreenAccess : AccessibilityService() {
         private var settleEpoch = epoch
         // The worker can time out while Android is processing the last request.
         @Volatile private var followState: String? = if (follow >= 0) "not_run" else null
-        @Volatile private var dispatched = 0
-        @Volatile private var observed = 0
-        @Volatile private var sending = false
+        @Volatile private var progress = BatchProgress()
+        val needsReadback get() = awaitingReadback || progress.let { it.sending || it.dispatched > 0 }
         var delayMs = 0L
             private set
-        val needsRead get() = detail != "none" && name != "ui.read"
+        @Volatile var awaitingReadback = false
+            private set
 
         private fun result(stop: String? = null) = obj(
             "state" to if (stop == null) "dispatched" else "stopped",
             "reason" to stop, "then_click" to followState
         ).apply {
             if (batch) {
+                val snapshot = progress
                 put("total", p.getJSONArray("keys").length())
-                put("dispatched", dispatched)
-                put("observed", observed)
-                if (sending) put("unconfirmed", true)
+                put("dispatched", snapshot.dispatched)
+                put("observed", snapshot.observed)
+                if (snapshot.sending) put("unconfirmed", true)
             }
         }
 
         private fun beginRead(before: UiScreen?) {
+            awaitingReadback = true
             source = before
             settling = null
             delayMs = 0
@@ -245,70 +271,113 @@ class ScreenAccess : AccessibilityService() {
                 waitMs >= 0 -> waitMs
                 before == null -> 1400L
                 name == "ui.scroll" -> 500L
+                // SET_TEXT can be accepted before the target finishes layout or IME work.
+                // Give that read the full adaptive ceiling, never a mandatory sleep.
+                followState == "not_run" -> ReadTiming.MAX_WAIT_MS
                 else -> timing.limit(before.window)
             }
         }
 
-        fun start(): JSONObject {
-            if (opening) {
-                beginRead(null)
-                return result().put("next", "ui.read")
+        fun opened(): JSONObject? = afterDispatch(null)
+
+        private fun afterDispatch(before: UiScreen?): JSONObject? {
+            if (detail == "none") return result().put("next", "ui.read")
+            beginRead(before)
+            return null
+        }
+
+        fun sample(): Sample {
+            guard()
+            val version = generation
+            if (version != epoch && (!awaitingReadback || batch)) reject("window changed")
+            return Sample(version, runCatching { capture(expected) })
+        }
+
+        fun advance(sample: Sample): JSONObject? {
+            if (sample.generation != generation) {
+                if (awaitingReadback && !batch && DeviceBridge.now() < until) return pause()
+                reject("window changed")
             }
-            val previous = frame
-            frame = null
+            sampleVersion = sample.generation
+            val tree = sample.tree.getOrElse { e ->
+                // Re-sample a missing root, never replay a dispatched action.
+                if (!awaitingReadback && e is NoWindow && DeviceBridge.now() < lookupUntil) {
+                    delayMs = if (delayMs == 0L) 8L else minOf(delayMs * 2, 32L)
+                    return null
+                }
+                if (awaitingReadback && DeviceBridge.now() < until &&
+                    ((e is NoWindow && (opening || epoch == generation)) ||
+                        (opening && e is ForegroundChanged))) return pause()
+                throw e
+            }
+            return if (awaitingReadback) observe(tree) else start(tree)
+        }
+
+        private fun publish(screen: UiScreen, full: Boolean, base: ScreenFrame?): JSONObject {
+            val next = ScreenFrame(screen, full)
+            val data = next.render(base)
+            if (data.toString().toByteArray().size > 60000) reject("screen too large")
+            return commit {
+                guard()
+                if (sampleVersion != generation) reject("window changed")
+                frame = next
+                data
+            }
+        }
+
+        private fun checkAction() {
+            guard()
+            if (epoch != generation) reject("window changed")
+        }
+
+        private fun start(tree: Capture): JSONObject? {
             if (detail == "delta") {
                 val id = p.optString("since", p.optString("frame"))
                 base = previous?.takeIf { it.id == id }
             }
             if (name == "ui.read") {
-                val state = capture().state
-                guard()
-                return publish(state, p.optString("detail") == "state", base)
+                return publish(tree.state, p.optString("detail") == "state", base)
             }
-            if (byButton || batch) {
-                val tree = capture(p.getString("package"))
-                if (batch) {
-                    sequence = ButtonSequence(p, tree.state)
-                    sendKey(tree)
-                } else {
-                    val key = ButtonKey(p.optString("view", p.optString("label")), p.has("view"))
-                    val id = tree.state.resolve(key) ?: reject("missing or ambiguous button, or protected input")
-                    act(tree, id, name, p, guard = guard)
-                    beginRead(tree.state)
-                }
-                return result().put("next", "ui.read")
+            if (batch) {
+                sequence = ButtonSequence(p, tree.state)
+                sendKey(tree)
+                return null
+            }
+            if (byButton) {
+                val key = ButtonKey(p.optString("view", p.optString("label")), p.has("view"))
+                val id = tree.state.resolve(key) ?: reject("missing or ambiguous button, or protected input")
+                act(tree, id, name, p, guard = ::checkAction)
+                return afterDispatch(tree.state)
             }
 
-            if (previous == null || previous.id != p.getString("frame") || previous.until <= DeviceBridge.now())
-                reject("stale frame, read again")
-            val tree = capture(previous.snapshot.pkg)
-            if (previous.snapshot != tree.state || previous.until <= DeviceBridge.now()) reject("stale frame, read again")
+            if (previous?.snapshot != tree.state || previous.until <= DeviceBridge.now()) reject("stale frame, read again")
             if (follow >= 0) {
+                if (tree.state.sensitive) reject("protected input")
                 val button = tree.state.items.getOrNull(follow) ?: reject("unknown follow-up button")
                 if (name != "ui.type" || detail == "none" || follow == p.getInt("id") ||
                     !button.plainButton || (button.text.isBlank() && button.label.isBlank()))
                     reject("invalid follow-up button")
             }
-            act(tree, p.getInt("id"), name, p, guard = guard)
-            beginRead(tree.state)
-            return result().put("next", "ui.read")
+            act(tree, p.getInt("id"), name, p, guard = ::checkAction)
+            return afterDispatch(tree.state)
         }
 
         private fun sendKey(tree: Capture) {
-            val id = checkNotNull(sequence).index(tree.state, dispatched)
-            act(tree, id, "ui.click", p, step = dispatched + 1) {
-                guard()
-                if (epoch != generation) reject("window changed")
-                sending = true
+            val before = progress
+            val id = checkNotNull(sequence).index(tree.state, before.dispatched)
+            act(tree, id, "ui.click", p, step = before.dispatched + 1) {
+                checkAction()
+                // A target can change its UI yet return false. Only an acknowledgement clears this flag.
+                progress = before.copy(sending = true)
             }
-            dispatched++
-            sending = false
+            progress = before.copy(dispatched = before.dispatched + 1)
             beginRead(tree.state)
         }
 
         private fun changedOnlyInput(before: UiScreen, after: UiScreen): Boolean {
             val id = p.getInt("id")
             return epoch == generation && before.window == after.window && before.pkg == after.pkg &&
+                before.sensitive == after.sensitive &&
                 before.items.size == after.items.size && before.items.indices.all { i ->
                     val old = before.items[i]
                     if (i == id) old.copy(text = p.getString("text")) == after.items[i] else old == after.items[i]
@@ -321,7 +390,6 @@ class ScreenAccess : AccessibilityService() {
         }
 
         private fun finish(state: UiScreen, status: String, stop: String? = null): JSONObject {
-            guard()
             val data = publish(state, detail == "state", base?.takeIf { epoch == generation })
             return result(stop).put("after", obj("ok" to true, "status" to status, "data" to data))
         }
@@ -335,31 +403,25 @@ class ScreenAccess : AccessibilityService() {
             if (epoch != generation || before.window != state.window) reject("window changed")
             if (state.sensitive) reject("protected input")
             val plan = checkNotNull(sequence)
-            val status = if (before == state) "unchanged" else "changed"
+            val same = before == state
+            val status = if (same) "unchanged" else "changed"
             // Do not count a changed or disabled key as proof of a change in the output.
             if (!plan.intact(state)) return finish(state, status, "button changed or ambiguous")
-            val changed = state != before && plan.observed(before, state, dispatched - 1)
+            val changed = !same && plan.observed(before, state, progress.dispatched - 1)
             if (!changed) {
                 if (DeviceBridge.now() < until) return pause()
                 return finish(state, status, "expected change not observed")
             }
-            observed++
+            progress = progress.copy(observed = progress.observed + 1)
             recordDelay()
-            if (dispatched == plan.size) return finish(state, status)
+            if (progress.dispatched == plan.size) return finish(state, status)
             // The readback is also a fresh lookup for the next action, never a saved Android node.
             sendKey(tree)
             return null
         }
 
-        fun observe(): JSONObject? {
-            guard()
+        private fun observe(tree: Capture): JSONObject? {
             val before = source
-            val expected = before?.pkg ?: p.getString("package")
-            val tree = try { capture(expected) } catch (e: DeviceBridge.Denied) {
-                if (opening && DeviceBridge.now() < until &&
-                    e.message in setOf("no active window", "foreground app changed")) return pause()
-                throw e
-            }
             val state = tree.state
             if (batch) return afterKey(tree, checkNotNull(before))
             val transition = opening || state.window != before?.window
@@ -377,7 +439,7 @@ class ScreenAccess : AccessibilityService() {
             if (before != null && before != state && !transition && name != "ui.scroll") recordDelay()
             if (pending && before != null && DeviceBridge.now() < until && changedOnlyInput(before, state)) {
                 act(tree, follow, "ui.click", p) {
-                    guard()
+                    checkAction()
                     if (DeviceBridge.now() >= until) reject("follow-up deadline")
                     followState = "unconfirmed"
                 }

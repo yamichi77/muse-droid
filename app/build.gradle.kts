@@ -10,8 +10,8 @@ android {
         applicationId = "io.github.yamichi77.musedroid"
         minSdk = 29
         targetSdk = 35
-        versionCode = 8
-        versionName = "0.8.0"
+        versionCode = 10
+        versionName = "1.0.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
     }
@@ -22,9 +22,9 @@ android {
         buildTypes.getByName("release").manifestPlaceholders["accessIcon"] = "@drawable/portrait_avatar"
         val icons = rootProject.file(".work/face/res")
         require(icons.resolve("drawable/access_avatar.png").isFile)
-        sourceSets.getByName("release").res.srcDirs(icons, "src/personal/res")
+        sourceSets.getByName("release").res.directories.addAll(listOf(icons.absolutePath, "src/personal/res"))
     }
-    sourceSets.getByName("androidTest").assets.srcDir("../vendor/muse-gadget-sdk/linux/tests/vectors")
+    sourceSets.getByName("androidTest").assets.directories.add("../vendor/muse-gadget-sdk/linux/tests/vectors")
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

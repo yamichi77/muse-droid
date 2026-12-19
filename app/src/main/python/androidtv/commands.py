@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 
 GUIDE = """# MuseDroid / Android Use
@@ -13,8 +14,9 @@ package, keys=["1","0","×","2","0","="] and since=<latest compact frame>. Use o
 element per tap, exact visible labels or "id:digit_1" for Android view IDs. Never
 send numeric node indexes as keys. Only use it when the owner requested the whole sequence and every key is
 already visible. For a known display, expect can list one exact changed output
-string per tap. Inspect dispatched, observed, state and the final value. If stopped
-or uncertain, inspect current state. Never replay the sequence or an uncertain write.
+string per tap. Inspect dispatched, observed, state and the final value. If unconfirmed
+is true, one extra tap may have taken effect. If stopped or uncertain, read the
+screen again. Never replay the sequence or an uncertain write.
 Tap once using ui.click(package=..., label="1") or view="digit_1" on a unique button.
 For other controls use frame and id from the same screen. Stale frame? Inspect again.
 Use after="delta" with frame-based actions on a stable screen, or pass since=<last
@@ -55,7 +57,7 @@ KEYS = field('1..12 taps in order. Strings are exact labels or id:digit_1 style 
 EXPECT = field("Optional exact changed display text per tap. One string per key.", "array")
 NODE = {"frame": field("Fresh frame from ui.read or after.data."),
         "id": field("Visible node number from this frame.", "integer")}
-NAME = field("Simple text file name inside the shared notebook, e.g. memo.txt.")
+NAME = field("1..52 letters, numbers, spaces, underscores or hyphens followed by .txt, e.g. memo.txt.")
 SPECS = {
     "device.status": spec("Connection, battery, network, storage, permissions and notification source."),
     "sensors.read": spec("Latest motion, light, proximity and power readings with ages. Retry if warming up."),
@@ -98,8 +100,27 @@ SPECS = {
 }
 
 
+# Share the input bounds with the PC tool schema without changing the SDK's
+# command registration format. Android checks note names again before file access.
+def text_limit(name, key):
+    if key == "text":
+        return 4000 if name == "note.create" else 1000 if name == "screen.show" else 500
+    return {"name": 56, "title": 60, "label": 100}.get(key, 200)
+
+
+def integer_range(name, key):
+    if key == "percent":
+        return (0, 75) if name == "media.volume" else (10, 100)
+    if key == "wait_ms":
+        return 0, 2000
+    return 0, 10000
+
+
+_INVALID_CHAR = re.compile(r"[\x00\ud800-\udfff]")
+
+
 def _text(value, limit):
-    return type(value) is str and 0 < len(value) <= limit and bool(value.strip()) and "\x00" not in value
+    return type(value) is str and 0 < len(value) <= limit and bool(value.strip()) and not _INVALID_CHAR.search(value)
 
 
 def validate(name, params):
@@ -117,14 +138,14 @@ def validate(name, params):
                 if not _text(item, 100) or (key == "keys" and item.startswith("id:") and not item[3:].strip()):
                     raise ValueError("invalid key or expected text")
         elif fields[key]["type"] == "integer":
-            if type(value) is not int or not 0 <= value <= 10000:
-                raise ValueError("invalid integer")
+            low, high = integer_range(name, key)
+            if type(value) is not int or not low <= value <= high:
+                raise ValueError(f"{key} must be an integer in {low}..{high}")
         else:
-            limit = 4000 if name == "note.create" else 1000 if name == "screen.show" else 500
-            if key != "text":
-                limit = 60 if key == "title" else 200
-            if not _text(value, 100 if key == "label" else limit):
+            if not _text(value, text_limit(name, key)):
                 raise ValueError("invalid text")
+            if key == "name" and not re.fullmatch(r"[\w -]{1,52}\.txt", value):
+                raise ValueError("invalid txt filename")
     if name == "ui.click":
         target = params.keys() & {"frame", "id", "package", "view", "label"}
         if target not in ({"frame", "id"}, {"package", "label"}, {"package", "view"}):
@@ -138,18 +159,17 @@ def validate(name, params):
         raise ValueError("delta needs a frame or since")
     if "since" in params and ("frame" in params or after != "delta" or params.get("detail") == "state"):
         raise ValueError("since requires a compact base without another frame")
-    if "wait_ms" in params and (params["wait_ms"] > 2000 or after == "none"):
-        raise ValueError("wait_ms must be 0..2000 with readback")
+    if "wait_ms" in params and after == "none":
+        raise ValueError("wait_ms requires readback")
     if params.get("detail", "compact") not in ("compact", "state"):
         raise ValueError("invalid detail")
     if "then_click" in params and (params["then_click"] == params["id"] or params.get("after") == "none"):
         raise ValueError("then_click needs a separate button and readback")
     if name == "ui.scroll" and params["direction"] not in ("forward", "backward"):
         raise ValueError("invalid direction")
-    if name == "media.volume" and params["percent"] > 75:
-        raise ValueError("volume too high")
-    if name == "screen.brightness" and not 10 <= params["percent"] <= 100:
-        raise ValueError("invalid brightness")
+
+
+COMMAND_LIMIT_MS = 7000
 
 
 class Runtime:
@@ -160,7 +180,7 @@ class Runtime:
     def specs(self, **device):
         return SPECS
 
-    def run(self, name, params, timeout_ms=None, *, pc=False):
+    def run(self, name, params, timeout_ms=None, *, pc=False, link=None):
         try:
             validate(name, params)
         except ValueError as exc:
@@ -168,10 +188,14 @@ class Runtime:
         if not self._lock.acquire(False):
             return {"ok": False, "error": "device busy, read state before retry"}
         try:
-            budget = min(7000, int(timeout_ms if timeout_ms is not None else 7000))
+            budget = COMMAND_LIMIT_MS if timeout_ms is None else min(COMMAND_LIMIT_MS, int(timeout_ms))
             if budget < 100:
                 return {"ok": False, "error": "timeout too short"}
-            response = self.native.execute(name, json.dumps(params, ensure_ascii=False), budget, pc)
+            args = json.dumps(params, ensure_ascii=False)
+            if link is None:
+                response = self.native.execute(name, args, budget, pc)
+            else:
+                response = self.native.execute(name, args, budget, pc, link)
             return json.loads(str(response))
         except Exception as exc:
             return {"ok": False, "error": "unconfirmed: " + type(exc).__name__}

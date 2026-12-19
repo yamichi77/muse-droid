@@ -8,10 +8,11 @@ if ($PersonalAvatar) { $apk = Join-Path $PSScriptRoot '..\out\MuseDroid-personal
 if (!(Test-Path -LiteralPath $adb)) { throw "ADB not found at $adb" }
 if (!$Serial) {
     & $adb devices -l
+    if ($LASTEXITCODE) { throw 'Failed to list ADB devices.' }
     Write-Host 'Specify -Serial to install on one device. No changes made.'
     return
 }
-if (!(Test-Path -LiteralPath $apk)) { throw 'Build out\MuseDroid.apk first.' }
+if (!(Test-Path -LiteralPath $apk)) { throw "Build '$apk' first." }
 function Read-DeviceProperty([string]$Property) {
     $value = & $adb -s $Serial shell getprop $Property
     if ($LASTEXITCODE -or !$value) { throw "Device unavailable or unauthorized ($Serial)" }
@@ -30,7 +31,10 @@ if ($PSCmdlet.ShouldProcess("$Serial / $model / API $api", "Install or update io
     if ($LASTEXITCODE -or "$path" -notmatch 'package:') { throw 'App installation could not be verified.' }
     Write-Host "Installed on $model"
     if ($Launch) {
-        & $adb -s $Serial shell am start -W io.github.yamichi77.musedroid/.ControlActivity
-        if ($LASTEXITCODE) { throw 'Launch failed.' }
+        $result = & $adb -s $Serial shell am start -W io.github.yamichi77.musedroid/.ControlActivity
+        $result
+        if ($LASTEXITCODE -or !($result -match '^\s*Status:\s*ok\s*$')) {
+            throw 'App installed, but launch could not be confirmed.'
+        }
     }
 }
