@@ -1,0 +1,48 @@
+title = "MuseDroid"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "muse-sdk-token"
+description = "Muse SDK token"
+regex = '''mgst_[A-Za-z0-9_-]{43}'''
+
+[[rules]]
+id = "personal-email"
+description = "Email address"
+regex = '''(?i)[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}'''
+[[rules.allowlists]]
+regexTarget = "match"
+regexes = ['''(?i)@users\.noreply\.github\.com$''','''(?i)@(?:[a-z0-9-]+\.)*example\.(com|net|org)$''']
+
+[[rules]]
+id = "personal-mobile"
+description = "Japanese mobile number"
+regex = '''(?:^|[^0-9])(?:0|\+81[- ]?)[789]0[- ]?[0-9]{4}[- ]?[0-9]{4}(?:$|[^0-9])'''
+
+[[rules]]
+id = "personal-home-path"
+description = "Local user profile"
+regex = '''(?i)(?:[A-Z]:[\\/]+Users[\\/]+|/Users/|/home/)[a-z0-9._-]+'''
+
+[[rules]]
+id = "device-serial"
+description = "Literal Android serial"
+regex = '''(?i)(?:adb(?:\.exe)?\s+-s\s+|-Serial\s+|ANDROID_SERIAL\s*=\s*)['"]?[a-z0-9]{9,24}\b'''
+
+[[allowlists]]
+description = "Kotlin receiver, not a mailbox"
+targetRules = ["personal-email"]
+regexTarget = "match"
+regexes = ['''^this@PairActivity\.dp$''']
+
+[[allowlists]]
+description = "Published SDK fixture. The push hook pins its exact upstream blob."
+targetRules = ["generic-api-key"]
+paths = ['''^vendor/muse-gadget-sdk/linux/tests/vectors/link_pairing_v5\.json$''']
+
+[[rules]]
+id = "private-network-ip"
+description = "Private LAN IPv4 address"
+regex = '''\b(?:10\.[0-9]{1,3}|192\.168|172\.(?:1[6-9]|2[0-9]|3[01]))(?:\.[0-9]{1,3}){2}\b'''

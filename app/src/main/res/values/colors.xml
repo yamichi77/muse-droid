@@ -1,0 +1,13 @@
+<resources>
+    <color name="bg">#10121D</color>
+    <color name="surface">#1C2030</color>
+    <color name="surface_hi">#292D42</color>
+    <color name="line">#33384D</color>
+    <color name="accent">#A4F3DA</color>
+    <color name="accent_ink">#103A36</color>
+    <color name="ink">#F6F5FF</color>
+    <color name="ink_dim">#B6BED4</color>
+    <color name="ok">#A4F3DA</color>
+    <color name="warn">#FFD598</color>
+    <color name="bad">#FFAABA</color>
+</resources>

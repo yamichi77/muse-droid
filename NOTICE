@@ -1,0 +1,22 @@
+MuseDroid / Android Use 0.8.0
+Personal, unofficial Android client. Not a Meta product.
+
+Muse Gadget Everywhere
+Copyright 2026 the project contributors.
+https://github.com/hypery11/muse-gadget-everywhere
+v0.5.0-beta.2 / 7aab50f82026a27fe8bfed47ccb12a8eae3b8170
+Apache License 2.0. Adapted portions of the Android BLE, foreground service,
+voice, audio, UI, sensor, test, build and Python integration code.
+Changes include a separate app ID and interface, Japanese localization,
+a limited command catalog, explicit sharing controls and a local MCP bridge.
+
+Muse Gadget SDK
+Copyright Meta Platforms, Inc. and affiliates.
+https://github.com/facebookincubator/muse-gadget-sdk
+6a1630e38ee1444b648beea70b02a2ef10bc9ac1
+Apache License 2.0. MuseDroid adapts link_client.py to stream binary responses on the Gadget API. SDK tokens are separately governed by https://gadgets.muse.ai/sdk-terms.
+No SDK token, Meta artwork, or upstream avatar is included.
+
+Gradle wrapper and Chaquopy are used to build and package this application.
+The Python runtime and its libraries (cryptography, cffi, pycparser, libffi
+and websockets) retain their respective licenses.
